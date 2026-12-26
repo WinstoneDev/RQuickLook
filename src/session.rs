@@ -45,6 +45,8 @@ pub enum Event {
 pub enum Effect {
     Resolve {
         generation: Generation,
+        /// Aucun aperçu encore : voir `SelectionSource::current`.
+        opening: bool,
     },
     Load {
         request: Request,
@@ -171,7 +173,10 @@ impl Session {
     fn resolve(&mut self) -> Vec<Effect> {
         let generation = self.next();
         self.resolving = Some(generation);
-        vec![Effect::Resolve { generation }]
+        vec![Effect::Resolve {
+            generation,
+            opening: self.target().is_none(),
+        }]
     }
 
     fn resolved(

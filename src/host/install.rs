@@ -73,6 +73,11 @@ impl Places {
     }
 }
 
+/// Vrai quand fichiers et registre sont détournés pour un essai.
+pub fn is_test() -> bool {
+    Places::current().test
+}
+
 pub fn config_path() -> PathBuf {
     Places::current().config.join("config.txt")
 }

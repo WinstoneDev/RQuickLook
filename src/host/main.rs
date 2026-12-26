@@ -88,6 +88,10 @@ fn main() {
 /// Une seule instance résidente par session ; le verrou vit autant que le processus.
 #[cfg(windows)]
 fn already_running() -> bool {
+    // Un essai cohabite avec la copie installée sur la machine de développement.
+    if install::is_test() {
+        return false;
+    }
     use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
     use windows::Win32::System::Threading::CreateMutexW;
     // SAFETY : mutex nommé, volontairement jamais libéré avant la fin du processus.

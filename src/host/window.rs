@@ -80,6 +80,9 @@ pub enum Mode {
     Once(PathBuf),
 }
 
+/// Génération demandée, et vrai s'il s'agit d'ouvrir un aperçu.
+type Query = (Generation, bool);
+
 enum Input {
     Event(Event),
     Key(KeyAction, Instant),
@@ -126,7 +129,7 @@ struct App {
     engine: Arc<Engine>,
     inbox: Receiver<Input>,
     outbox: Sender<Input>,
-    shell: Sender<Generation>,
+    shell: Sender<Query>,
     cancel: CancelToken,
     painter: Painter,
     palette: Palette,
@@ -234,8 +237,8 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
 }
 
 /// Un thread COM par application : il sérialise les lectures de sélection.
-fn start_shell(window: HWND, events: Sender<Input>) -> Sender<Generation> {
-    let (send, receive) = channel::<Generation>();
+fn start_shell(window: HWND, events: Sender<Input>) -> Sender<Query> {
+    let (send, receive) = channel::<Query>();
     let window = window.0 as isize;
     std::thread::spawn(move || {
         // SAFETY : initialisation COM propre à ce thread.
@@ -245,12 +248,13 @@ fn start_shell(window: HWND, events: Sender<Input>) -> Sender<Generation> {
         let mut source = ExplorerSource {
             preview: HWND(window as *mut _),
         };
-        while let Ok(mut generation) = receive.recv() {
+        while let Ok(mut query) = receive.recv() {
             // Seule la dernière demande compte.
             while let Ok(newer) = receive.try_recv() {
-                generation = newer;
+                query = newer;
             }
-            let result = source.current(generation);
+            let (generation, opening) = query;
+            let result = source.current(generation, opening);
             let _ = events.send(Input::Event(Event::Resolved { generation, result }));
             wake();
         }
@@ -397,8 +401,11 @@ impl App {
     fn handle(&mut self, event: Event) {
         for effect in self.session.apply(event) {
             match effect {
-                Effect::Resolve { generation } => {
-                    let _ = self.shell.send(generation);
+                Effect::Resolve {
+                    generation,
+                    opening,
+                } => {
+                    let _ = self.shell.send((generation, opening));
                 }
                 Effect::Cancel => self.cancel.cancel(),
                 Effect::Load { request } => self.load(request),

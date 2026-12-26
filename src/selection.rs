@@ -79,13 +79,22 @@ impl fmt::Display for SelectionError {
 /// Port vers l'environnement de bureau.
 pub trait SelectionSource {
     /// Lit la sélection actuelle et la marque avec `generation`.
-    fn current(&mut self, generation: Generation) -> Result<Selection, SelectionError>;
+    ///
+    /// `opening` : l'utilisateur vient de demander un aperçu. Si rien n'est sélectionné,
+    /// la source sélectionne alors l'élément qui a le focus, comme le ferait Espace.
+    fn current(
+        &mut self,
+        generation: Generation,
+        opening: bool,
+    ) -> Result<Selection, SelectionError>;
 }
 
 /// ADAPTATEUR DE TEST : rejoue des réponses préparées, sans Explorateur ni Windows.
 #[derive(Default)]
 pub struct FakeSelectionSource {
     answers: VecDeque<Result<Selection, SelectionError>>,
+    /// Élément mis en évidence sans être sélectionné.
+    pub focused: Option<Selection>,
 }
 
 impl FakeSelectionSource {
@@ -95,11 +104,19 @@ impl FakeSelectionSource {
 }
 
 impl SelectionSource for FakeSelectionSource {
-    fn current(&mut self, generation: Generation) -> Result<Selection, SelectionError> {
-        let mut selection = self
+    fn current(
+        &mut self,
+        generation: Generation,
+        opening: bool,
+    ) -> Result<Selection, SelectionError> {
+        let answer = self
             .answers
             .pop_front()
-            .unwrap_or(Err(SelectionError::Empty))?;
+            .unwrap_or(Err(SelectionError::Empty));
+        let mut selection = match (answer, &self.focused) {
+            (Err(SelectionError::Empty), Some(focused)) if opening => focused.clone(),
+            (answer, _) => answer?,
+        };
         selection.generation = generation;
         Ok(selection)
     }

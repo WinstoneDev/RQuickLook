@@ -2,6 +2,12 @@
 
 Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/). Versions selon [SemVer](https://semver.org/lang/fr/).
 
+## [0.2.1] - 2026-12-26
+
+### Corrigé
+
+- Espace ouvre l’aperçu dès l’ouverture d’un dossier, quand Windows met un élément en évidence sans le sélectionner. Il fallait auparavant cliquer sur un fichier ou appuyer deux fois.
+
 ## [0.2.0] - 2026-12-26
 
 Première version publique.
@@ -19,4 +25,5 @@ Première version publique.
 
 - La démonstration web ne retient plus Espace sur les boutons et les champs.
 
+[0.2.1]: https://github.com/WinstoneDev/RQuickLook/releases/tag/v0.2.1
 [0.2.0]: https://github.com/WinstoneDev/RQuickLook/releases/tag/v0.2.0

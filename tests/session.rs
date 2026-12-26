@@ -39,8 +39,12 @@ fn drive(session: &mut Session, source: &mut FakeSelectionSource, event: Event) 
     let mut queue = session.apply(event);
     while !queue.is_empty() {
         let effect = queue.remove(0);
-        if let Effect::Resolve { generation } = effect {
-            let result = source.current(generation);
+        if let Effect::Resolve {
+            generation,
+            opening,
+        } = effect
+        {
+            let result = source.current(generation, opening);
             queue.extend(session.apply(Event::Resolved { generation, result }));
         } else {
             rest.push(effect);
@@ -178,6 +182,22 @@ fn renaming_or_missing_selection_gives_the_key_back() {
         );
         assert_eq!(s.phase(), Phase::Closed);
     }
+}
+
+/// À l'ouverture d'un dossier, Windows met un élément en évidence sans le sélectionner.
+#[test]
+fn space_adopts_the_focused_item_but_following_never_does() {
+    let (mut s, mut src) = (Session::default(), FakeSelectionSource::default());
+    src.focused = Some(selection("A"));
+    let g = load_generation(&drive(&mut s, &mut src, Event::Toggle));
+    s.apply(Event::Loaded {
+        generation: g,
+        result: Ok(preview(g, "A")),
+    });
+    // Changer de dossier aperçu ouvert ne doit pas sélectionner un fichier tout seul.
+    src.focused = Some(selection("B"));
+    assert!(drive(&mut s, &mut src, Event::SelectionChanged).is_empty());
+    assert_eq!(shown_text(&s), "A");
 }
 
 #[test]

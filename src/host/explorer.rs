@@ -21,7 +21,7 @@ use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Shell::{
     IFolderView, IShellBrowser, IShellItemArray, IShellView, IShellWindows, IWebBrowserApp,
     SID_STopLevelBrowser, ShellWindows, CSIDL_DESKTOP, SIGDN_FILESYSPATH, SVGIO_SELECTION,
-    SWC_DESKTOP, SWFO_NEEDDISPATCH,
+    SVSI_ENSUREVISIBLE, SVSI_FOCUSED, SVSI_SELECT, SWC_DESKTOP, SWFO_NEEDDISPATCH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId,
@@ -138,6 +138,7 @@ impl SelectionSource for ExplorerSource {
     fn current(
         &mut self,
         generation: Generation,
+        opening: bool,
     ) -> std::result::Result<Selection, SelectionError> {
         // SAFETY : simple lecture de la fenêtre active.
         let window = unsafe { GetForegroundWindow() };
@@ -149,7 +150,7 @@ impl SelectionSource for ExplorerSource {
             Host::Desktop => desktop_view().map_err(lost)?,
         }
         .ok_or(SelectionError::NotFileSystem)?;
-        let path = selected_path(&view)?;
+        let path = selected_path(&view, opening && !editable)?;
         let monitor = match host {
             Host::Folder => None,
             // La fenêtre du bureau couvre tous les écrans : suivre l'icône.
@@ -228,12 +229,29 @@ fn desktop_view() -> Result<Option<IShellView>> {
     }
 }
 
-fn selected_path(view: &IShellView) -> std::result::Result<PathBuf, SelectionError> {
+fn selected_path(
+    view: &IShellView,
+    adopt_focused: bool,
+) -> std::result::Result<PathBuf, SelectionError> {
     let lost = |e: windows::core::Error| SelectionError::Unavailable(e.message());
     // SAFETY : la chaîne allouée par le Shell est libérée après copie.
     unsafe {
         let folder: IFolderView = view.cast().map_err(lost)?;
         match folder.ItemCount(SVGIO_SELECTION).map_err(lost)? {
+            0 if adopt_focused => {
+                // Windows met en évidence un élément sans le sélectionner à l'ouverture d'un
+                // dossier. Espace le sélectionnerait : faire de même avant de l'afficher.
+                let index = folder
+                    .GetFocusedItem()
+                    .ok()
+                    .filter(|i| *i >= 0)
+                    .ok_or(SelectionError::Empty)?;
+                let flags = SVSI_SELECT.0 | SVSI_FOCUSED.0 | SVSI_ENSUREVISIBLE.0;
+                folder.SelectItem(index, flags as u32).map_err(lost)?;
+                if folder.ItemCount(SVGIO_SELECTION).map_err(lost)? != 1 {
+                    return Err(SelectionError::Empty);
+                }
+            }
             0 => return Err(SelectionError::Empty),
             1 => {}
             _ => return Err(SelectionError::Multiple),
