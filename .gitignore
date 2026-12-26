@@ -1,0 +1,8 @@
+/target/
+.env*
+*.db*
+*.sqlite*
+/local/
+*.log
+.DS_Store
+/dist/

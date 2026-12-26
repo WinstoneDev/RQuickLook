@@ -1,0 +1,75 @@
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: read
+jobs:
+  package:
+    name: Setup ${{ matrix.arch }}
+    strategy:
+      matrix:
+        include:
+          - { arch: x64, os: windows-latest, target: x86_64-pc-windows-msvc }
+          - { arch: x86, os: windows-latest, target: i686-pc-windows-msvc }
+          - { arch: arm64, os: windows-11-arm, target: aarch64-pc-windows-msvc }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+      - name: Comparer l'étiquette et Cargo.toml
+        run: |
+          $version = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version = "([^"]+)"').Groups[1].Value
+          if ($env:GITHUB_REF_NAME -ne "v$version") { throw "Étiquette $env:GITHUB_REF_NAME, version $version" }
+      - run: rustup target add ${{ matrix.target }}
+      - run: cargo test --locked --target ${{ matrix.target }}
+      - name: Installer Inno Setup
+        run: |
+          $file = "$env:RUNNER_TEMP\innosetup.exe"
+          Invoke-WebRequest https://github.com/jrsoftware/issrc/releases/download/is-6_7_3/innosetup-6.7.3.exe -OutFile $file
+          $hash = (Get-FileHash $file -Algorithm SHA256).Hash
+          if ($hash -ne '9c73c3bae7ed48d44112a0f48e66742c00090bdb5bef71d9d3c056c66e97b732') { throw "Empreinte inattendue : $hash" }
+          $process = Start-Process $file '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER' -PassThru -Wait
+          if ($process.ExitCode) { throw "Inno Setup : code $($process.ExitCode)" }
+          "$env:LOCALAPPDATA\Programs\Inno Setup 6" >> $env:GITHUB_PATH
+      - run: ./scripts/package.ps1 -Arch ${{ matrix.arch }}
+      - name: Installer, mettre à jour, désinstaller
+        run: ./scripts/test-setup.ps1 -Setup (Get-Item dist/*setup*.exe).FullName
+      - uses: actions/upload-artifact@v7
+        with:
+          name: package-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
+  publish:
+    name: Publier
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          pattern: package-*
+          merge-multiple: true
+      - name: Empreintes et notes de version
+        run: |
+          test "$(ls dist | wc -l)" -eq 6
+          (cd dist && sha256sum -- * > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          version="${GITHUB_REF_NAME#v}"
+          awk -v v="## [$version]" 'index($0, v) == 1 {on = 1; next} on && /^(## |\[)/ {exit} on' CHANGELOG.md > notes.md
+          grep -q '[^[:space:]]' notes.md
+          cat .github/release-footer.md >> notes.md
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: dist/*
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "RQuickLook ${GITHUB_REF_NAME#v}" --notes-file notes.md
+        env:
+          GH_TOKEN: ${{ github.token }}

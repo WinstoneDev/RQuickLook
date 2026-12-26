@@ -1,0 +1,34 @@
+# Recette de RQuickLook
+
+## Référence CLI
+
+Entrée README.md. Résultat attendu dans fixtures/expected.txt sur une extraction propre. Sans arguments, attendre le code 2. Pour la démo, vérifier les libellés, la navigation au clavier, le zoom 200 %, les valeurs vides et la réinitialisation après rechargement.
+
+## Scénarios
+
+Automatisés par `cargo test --locked` :
+
+- [x] Sélection — Une réponse A après B est ignorée. Espace dans un champ texte reste natif.
+- [x] Rendu — Une image démesurée passe en fiche informative. Aucune macro ni ressource distante.
+- [x] Documents — PDF corrompu et archive récursive ne ferment pas l’hôte.
+- [x] Distribution — Désinstallation sans raccourci résiduel.
+
+À refaire à la main avant une version, sur des fichiers synthétiques :
+
+- [x] Espace, trois flèches, Échap dans un dossier. L’Explorateur garde le focus.
+- [x] F2 puis Espace : aucun aperçu ne s’ouvre.
+- [x] Une lettre puis Espace aussitôt : recherche par nom, aucun aperçu.
+- [x] Activer l’aperçu, puis Échap : le focus revient à la fenêtre source.
+- [x] Deux onglets : l’aperçu correspond à l’onglet affiché.
+- [x] Fichier du bureau. Fermeture de l’Explorateur pendant l’aperçu.
+- [x] Raccourci personnalisé. Dossier exclu.
+- [ ] Second écran à 150 % : centrage et netteté.
+- [ ] Contraste élevé et lecteur d’écran réel.
+- [ ] Menu de la zone de notification, démarrage automatique réel.
+- [ ] Véritable fichier OneDrive en ligne uniquement.
+
+## Mesures
+
+Compiler en release. Noter OS, CPU, mémoire et taille du jeu de données. Séparer démarrage à froid et 30 répétitions à chaud. Rapporter médiane, p95, mémoire maximale et erreurs.
+
+Résultats dans MESURES.md.
