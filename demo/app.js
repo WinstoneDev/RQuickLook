@@ -24,7 +24,9 @@ async function show(f){
  const bytes=new Uint8Array(await f.slice(0,65536).arrayBuffer())
  if(id===seq)row(bytes.includes(0)?'Aperçu binaire indisponible':new TextDecoder().decode(bytes)+(f.size>65536?' […]':''))
 }
-q('input').onchange=e=>show(e.target.files[0])
+// Rendre le focus : sinon Espace rouvrirait le sélecteur au lieu de basculer l’aperçu.
+q('input').onchange=e=>{e.target.blur?.();show(e.target.files[0])}
 window.ondragover=e=>e.preventDefault()
 window.ondrop=e=>{e.preventDefault();show(e.dataTransfer.files[0])}
-window.onkeydown=e=>{if(e.key==='Escape')box.hidden=true;if(current&&e.code==='Space'){e.preventDefault();box.hidden=!box.hidden}}
+const typing=t=>t?.closest?.('input,textarea,select,button,[contenteditable]')
+window.onkeydown=e=>{if(e.key==='Escape')box.hidden=true;if(current&&e.code==='Space'&&!typing(e.target)){e.preventDefault();box.hidden=!box.hidden}}

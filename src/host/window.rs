@@ -1,0 +1,1633 @@
+//! Fenêtre d'aperçu : traduit les messages Windows en événements et exécute les effets.
+//!
+//! La fenêtre s'affiche sans prendre le focus : l'Explorateur garde le clavier,
+//! donc les flèches continuent d'y déplacer la sélection.
+use crate::content::{glyph, Content};
+use crate::explorer::{self, ExplorerSource};
+use crate::paint::{area, wide, Align, Area, Canvas, Painter, Palette, Style};
+use crate::sandbox::Sandbox;
+use crate::{accessibility, install, keyboard, tray};
+use rquicklook::config::{Config, Theme};
+use rquicklook::keys::{KeyAction, Shortcut};
+use rquicklook::layout::{human_size, window_rect};
+use rquicklook::preview::{Kind, Payload, Preview, PreviewError, Request};
+use rquicklook::provider::{Budget, CancelToken, Engine};
+use rquicklook::selection::{Generation, Monitor, Rect, Selection, SelectionSource, WindowId};
+use rquicklook::session::{Effect, Event, Phase, Session};
+use std::cell::RefCell;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
+use std::time::Instant;
+use windows::core::{w, Result, BOOL, PCWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::Graphics::Gdi::{InvalidateRect, ScreenToClient, ValidateRect};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{HeapOptimizeResources, HeapSetInformation};
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+use windows::Win32::System::SystemServices::{
+    HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION, HEAP_OPTIMIZE_RESOURCES_INFORMATION,
+};
+use windows::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT};
+use windows::Win32::UI::Accessibility::{
+    SetWinEventHook, UnhookWinEvent, HCF_HIGHCONTRASTON, HIGHCONTRASTW, HWINEVENTHOOK,
+};
+use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
+use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::{ITaskbarList, TaskbarList};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+pub const CLASS: PCWSTR = w!("RQuickLook.Preview");
+const HEADER: f32 = 56.0;
+const NOTICE: f32 = 30.0;
+/// Des événements attendent dans la file.
+const WM_WAKE: u32 = WM_APP + 1;
+pub const WM_TRAY: u32 = WM_APP + 2;
+const WM_FOREGROUND: u32 = WM_APP + 3;
+const WM_FOLLOW: u32 = WM_APP + 4;
+const WM_SOURCE_GONE: u32 = WM_APP + 5;
+const TIMER_SLOW: usize = 1;
+const TIMER_FOLLOW: usize = 2;
+const TIMER_REFINE: usize = 3;
+const TIMER_PURGE: usize = 4;
+/// Un fichier affiché plus vite n'a pas besoin d'état d'attente.
+const SLOW_MS: u32 = 150;
+const FOLLOW_MS: u32 = 30;
+/// Le cache est rendu au système après ce délai sans aperçu.
+const PURGE_MS: u32 = 60_000;
+const MAX_LOADS: usize = 8;
+
+static WINDOW: AtomicIsize = AtomicIsize::new(0);
+static SOURCE: AtomicIsize = AtomicIsize::new(0);
+/// Une relecture de la sélection est déjà programmée.
+static FOLLOWING: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+}
+
+pub enum Mode {
+    /// Attend la touche d'aperçu dans l'Explorateur.
+    Resident,
+    /// Affiche un fichier puis s'arrête.
+    Once(PathBuf),
+}
+
+enum Input {
+    Event(Event),
+    Key(KeyAction, Instant),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Action {
+    Close,
+    Theme,
+    Wrap,
+    ZoomIn,
+    ZoomOut,
+    Rotate,
+    PreviousPage,
+    NextPage,
+    Download,
+}
+
+struct Button {
+    action: Action,
+    rect: Area,
+    glyph: &'static str,
+    label: &'static str,
+    enabled: bool,
+}
+
+#[derive(Default)]
+struct Header {
+    title: String,
+    subtitle: String,
+    glyph: &'static str,
+}
+
+enum Drag {
+    /// Écart entre la souris et le haut du curseur de défilement.
+    Scroll(f32),
+    Pan((f32, f32)),
+}
+
+struct App {
+    window: HWND,
+    once: bool,
+    session: Session,
+    engine: Arc<Engine>,
+    inbox: Receiver<Input>,
+    outbox: Sender<Input>,
+    shell: Sender<Generation>,
+    cancel: CancelToken,
+    painter: Painter,
+    palette: Palette,
+    content: Content,
+    header: Header,
+    truncated: bool,
+    /// Fichier et page du contenu affiché, pour conserver zoom et rotation.
+    current: Option<(PathBuf, u32)>,
+    buttons: Vec<Button>,
+    hover: Option<Action>,
+    focus: Option<Action>,
+    drag: Option<Drag>,
+    config: Config,
+    config_path: PathBuf,
+    /// L'utilisateur a déplacé la fenêtre : ne plus la recentrer.
+    placed: bool,
+    hooks: Vec<HWINEVENTHOOK>,
+    pressed_at: Option<Instant>,
+    trace: Option<PathBuf>,
+}
+
+pub fn run(mode: Mode, trace: Option<PathBuf>) -> Result<()> {
+    // SAFETY : création classique de fenêtre ; le thread pompe ensuite ses messages.
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        let instance = GetModuleHandleW(None)?;
+        let class = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
+            lpfnWndProc: Some(procedure),
+            hInstance: instance.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            hIcon: tray::icon(false),
+            lpszClassName: CLASS,
+            ..Default::default()
+        };
+        if RegisterClassExW(&class) == 0 {
+            return Err(windows::core::Error::from_thread());
+        }
+        let window = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            CLASS,
+            w!("RQuickLook"),
+            WS_OVERLAPPEDWINDOW,
+            0,
+            0,
+            100,
+            100,
+            None,
+            None,
+            Some(instance.into()),
+            None,
+        )?;
+        WINDOW.store(window.0 as isize, Ordering::Relaxed);
+        let app = App::new(window, &mode, trace)?;
+        APP.set(Some(app));
+        match mode {
+            Mode::Resident => {
+                let sender = with_app(|app| app.outbox.clone()).ok_or(E_FAIL)?;
+                keyboard::start(window, move |action| {
+                    let _ = sender.send(Input::Key(action, Instant::now()));
+                    wake();
+                })?;
+                tray::add(window);
+            }
+            Mode::Once(path) => {
+                let monitor = explorer::monitor_of(GetForegroundWindow());
+                with_app(|app| {
+                    app.pressed_at = Some(Instant::now());
+                    app.handle(Event::Open(Selection {
+                        generation: 0,
+                        path,
+                        editable: false,
+                        monitor,
+                        window: WindowId(0),
+                    }))
+                });
+            }
+        }
+        let mut message = MSG::default();
+        while GetMessageW(&mut message, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+        tray::remove(window);
+        APP.set(None);
+    }
+    Ok(())
+}
+
+fn wake() {
+    post(WM_WAKE, 0);
+}
+
+fn post(message: u32, value: isize) {
+    let window = HWND(WINDOW.load(Ordering::Relaxed) as *mut _);
+    // SAFETY : envoi asynchrone ; une fenêtre détruite renvoie une erreur ignorée.
+    let _ = unsafe { PostMessageW(Some(window), message, WPARAM(0), LPARAM(value)) };
+}
+
+/// Les messages envoyés pendant un traitement (déplacement, activation) reviennent
+/// ici alors que l'état est emprunté : ils prennent alors leur chemin par défaut.
+fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
+    APP.with(|cell| cell.try_borrow_mut().ok()?.as_mut().map(f))
+}
+
+/// Un thread COM par application : il sérialise les lectures de sélection.
+fn start_shell(window: HWND, events: Sender<Input>) -> Sender<Generation> {
+    let (send, receive) = channel::<Generation>();
+    let window = window.0 as isize;
+    std::thread::spawn(move || {
+        // SAFETY : initialisation COM propre à ce thread.
+        if unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_err() {
+            return;
+        }
+        let mut source = ExplorerSource {
+            preview: HWND(window as *mut _),
+        };
+        while let Ok(mut generation) = receive.recv() {
+            // Seule la dernière demande compte.
+            while let Ok(newer) = receive.try_recv() {
+                generation = newer;
+            }
+            let result = source.current(generation);
+            let _ = events.send(Input::Event(Event::Resolved { generation, result }));
+            wake();
+        }
+    });
+    send
+}
+
+impl App {
+    fn new(window: HWND, mode: &Mode, trace: Option<PathBuf>) -> Result<Self> {
+        let config_path = install::config_path();
+        let (config, _) = Config::load(&config_path);
+        let (outbox, inbox) = channel();
+        let engine = Engine::new(
+            Arc::new(Sandbox),
+            Budget::default(),
+            config.cache_mb as usize * 1024 * 1024,
+        );
+        engine.set_excluded(config.excluded.clone());
+        keyboard::set_shortcut(config.shortcut);
+        let mut app = Self {
+            window,
+            once: matches!(mode, Mode::Once(_)),
+            session: Session::default(),
+            engine: Arc::new(engine),
+            inbox,
+            shell: start_shell(window, outbox.clone()),
+            outbox,
+            cancel: CancelToken::default(),
+            painter: Painter::new(window)?,
+            palette: Palette::DARK,
+            content: Content::Empty,
+            header: Header::default(),
+            truncated: false,
+            current: None,
+            buttons: Vec::new(),
+            hover: None,
+            focus: None,
+            drag: None,
+            config,
+            config_path,
+            placed: false,
+            hooks: Vec::new(),
+            pressed_at: None,
+            trace,
+        };
+        app.apply_theme();
+        // SAFETY : attributs DWM sur notre fenêtre ; ignorés par les anciens Windows.
+        unsafe {
+            let round = DWMWCP_ROUND;
+            let _ = DwmSetWindowAttribute(
+                window,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&raw const round).cast(),
+                size_of_val(&round) as u32,
+            );
+            // Une marge conserve l'ombre système malgré l'en-tête dessiné par nos soins.
+            let margins = MARGINS {
+                cyTopHeight: 1,
+                ..Default::default()
+            };
+            let _ = DwmExtendFrameIntoClientArea(window, &margins);
+            SetWindowPos(
+                window,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            )?;
+        }
+        Ok(app)
+    }
+
+    fn apply_theme(&mut self) {
+        self.palette = if high_contrast() {
+            Palette::high_contrast()
+        } else {
+            match self.config.theme {
+                Theme::Dark => Palette::DARK,
+                Theme::Light => Palette::LIGHT,
+                Theme::Auto if system_is_light() => Palette::LIGHT,
+                Theme::Auto => Palette::DARK,
+            }
+        };
+        let dark = BOOL::from(self.palette.dark);
+        let border = self.palette.border();
+        // SAFETY : attributs DWM lus immédiatement.
+        unsafe {
+            for (attribute, value) in [
+                (DWMWA_USE_IMMERSIVE_DARK_MODE, (&raw const dark).cast()),
+                (DWMWA_BORDER_COLOR, (&raw const border).cast()),
+            ] {
+                let _ = DwmSetWindowAttribute(self.window, attribute, value, 4);
+            }
+        }
+        self.redraw();
+    }
+
+    fn redraw(&self) {
+        // SAFETY : fenêtre détenue par l'application.
+        let _ = unsafe { InvalidateRect(Some(self.window), None, false) };
+    }
+
+    fn scale(&self) -> f32 {
+        // SAFETY : fenêtre détenue par l'application.
+        unsafe { GetDpiForWindow(self.window).max(96) as f32 / 96.0 }
+    }
+
+    fn client(&self) -> (f32, f32) {
+        let mut rect = RECT::default();
+        // SAFETY : structure locale.
+        let _ = unsafe { GetClientRect(self.window, &mut rect) };
+        (rect.right as f32, rect.bottom as f32)
+    }
+
+    fn view(&self) -> Area {
+        let (w, h) = self.client();
+        let s = self.scale();
+        let notice = if self.truncated { NOTICE * s } else { 0.0 };
+        area(0.0, HEADER * s, w, h - notice)
+    }
+
+    fn cell(&mut self) -> (f32, f32) {
+        let scale = self.scale();
+        self.painter.cell(scale).unwrap_or((8.0, 18.0))
+    }
+
+    // --- Événements et effets ------------------------------------------------
+
+    fn drain(&mut self) {
+        while let Ok(input) = self.inbox.try_recv() {
+            match input {
+                Input::Event(event) => self.handle(event),
+                Input::Key(KeyAction::Close, _) => self.handle(Event::Close),
+                Input::Key(_, at) => {
+                    self.pressed_at = Some(at);
+                    self.handle(Event::Toggle);
+                }
+            }
+        }
+    }
+
+    fn handle(&mut self, event: Event) {
+        for effect in self.session.apply(event) {
+            match effect {
+                Effect::Resolve { generation } => {
+                    let _ = self.shell.send(generation);
+                }
+                Effect::Cancel => self.cancel.cancel(),
+                Effect::Load { request } => self.load(request),
+                Effect::Present => self.present(),
+                Effect::Hide => self.hide(),
+                Effect::RestoreFocus(id) => self.restore_focus(id),
+                Effect::ReplayKey => keyboard::replay(self.window),
+            }
+        }
+        keyboard::set_preview_open(self.session.phase() != Phase::Closed);
+    }
+
+    fn load(&mut self, request: Request) {
+        static RUNNING: AtomicUsize = AtomicUsize::new(0);
+        self.cancel = CancelToken::default();
+        let (cancel, engine) = (self.cancel.clone(), self.engine.clone());
+        let events = self.outbox.clone();
+        let generation = request.generation;
+        // SAFETY : minuteurs de notre fenêtre.
+        unsafe {
+            let _ = KillTimer(Some(self.window), TIMER_PURGE);
+            SetTimer(Some(self.window), TIMER_SLOW, SLOW_MS, None);
+        }
+        // Un partage réseau muet peut retenir un thread : en borner le nombre.
+        if RUNNING.fetch_add(1, Ordering::Relaxed) >= MAX_LOADS {
+            RUNNING.fetch_sub(1, Ordering::Relaxed);
+            let result = Err(PreviewError::Other(
+                "Trop de lectures en attente. Un disque ou un réseau ne répond plus.".into(),
+            ));
+            let _ = events.send(Input::Event(Event::Loaded { generation, result }));
+            wake();
+            return;
+        }
+        std::thread::spawn(move || {
+            let result = catch_unwind(AssertUnwindSafe(|| engine.preview(&request, &cancel)))
+                .unwrap_or_else(|_| Err(PreviewError::Corrupt("erreur interne".into())));
+            RUNNING.fetch_sub(1, Ordering::Relaxed);
+            let _ = events.send(Input::Event(Event::Loaded { generation, result }));
+            wake();
+        });
+    }
+
+    /// Reflète l'état de la session dans la fenêtre.
+    fn present(&mut self) {
+        // SAFETY : minuteur de notre fenêtre.
+        let _ = unsafe { KillTimer(Some(self.window), TIMER_SLOW) };
+        let Some(target) = self.session.target() else {
+            return;
+        };
+        let (monitor, path, source) = (target.monitor, target.path.clone(), target.window);
+        let name = path
+            .file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy();
+        let name = rquicklook::text::display_name(&name);
+        self.truncated = false;
+        let mut same_file = false;
+        if self.session.phase() == Phase::Loading {
+            // Une page ou une finesse en cours garde l'ancien rendu à l'écran.
+            same_file = self.current.as_ref().is_some_and(|(p, _)| *p == path);
+            if !same_file {
+                self.content = Content::Loading;
+                self.current = None;
+                self.header = Header {
+                    title: name,
+                    subtitle: "Chargement…".into(),
+                    glyph: "\u{E8A5}",
+                };
+            }
+        } else if let Some(shown) = self.session.shown() {
+            match &shown.outcome {
+                Ok(preview) => {
+                    self.header = describe(preview);
+                    self.truncated = preview.truncated;
+                    let mut content = Content::new(preview, details(preview));
+                    if let Some((_, page)) = self.current.as_ref().filter(|(p, _)| *p == path) {
+                        same_file = true;
+                        content.inherit(&self.content, *page == shown.page);
+                    }
+                    self.content = content;
+                }
+                Err(error) => {
+                    self.content = Content::Failed(error.to_string());
+                    self.header = Header {
+                        title: name,
+                        subtitle: "Aperçu impossible".into(),
+                        glyph: "\u{E7BA}",
+                    };
+                }
+            }
+            self.current = Some((path, shown.page));
+        }
+        self.show(monitor, source, same_file);
+        self.announce();
+    }
+
+    fn show(&mut self, monitor: Monitor, source: WindowId, same_file: bool) {
+        // SAFETY : opérations sur notre fenêtre.
+        unsafe {
+            let hidden = !IsWindowVisible(self.window).as_bool();
+            if hidden {
+                self.placed = false;
+            }
+            if !(self.placed || same_file) {
+                let rect = self.wanted_rect(&monitor);
+                // Masquée par DWM tant que son contenu n'est pas dessiné : pas d'éclair vide.
+                if hidden {
+                    self.cloak(true);
+                }
+                let flags = if self.once {
+                    SWP_SHOWWINDOW
+                } else {
+                    SWP_SHOWWINDOW | SWP_NOACTIVATE
+                };
+                let after = if self.once { HWND_TOP } else { HWND_TOPMOST };
+                // Deux appels : le premier peut changer d'écran, donc d'échelle.
+                for _ in 0..2 {
+                    let _ = SetWindowPos(
+                        self.window,
+                        Some(after),
+                        rect.left,
+                        rect.top,
+                        rect.width(),
+                        rect.height(),
+                        flags,
+                    );
+                }
+            }
+            self.paint();
+            if hidden {
+                self.cloak(false);
+                if self.once {
+                    let _ = SetForegroundWindow(self.window);
+                } else {
+                    self.follow(source);
+                    self.leave_taskbar();
+                }
+            }
+        }
+        self.trace();
+    }
+
+    fn wanted_rect(&mut self, monitor: &Monitor) -> Rect {
+        let s = monitor.dpi as f32 / 96.0;
+        let cell = self.painter.cell(s).unwrap_or((8.0, 18.0));
+        let most = (
+            monitor.work.width() as f32 * 0.85,
+            monitor.work.height() as f32 * 0.85 - HEADER * s,
+        );
+        let (w, h) = self.content.wanted(s, cell, most);
+        let notice = if self.truncated { NOTICE * s } else { 0.0 };
+        // Les commandes de page et de zoom doivent laisser place au titre.
+        let narrowest = match &self.content {
+            Content::Bitmap(b) if b.bitmap.pages > 1 => 640.0,
+            _ => 480.0,
+        };
+        window_rect((w, h + HEADER * s + notice), (narrowest, 260.0), monitor)
+    }
+
+    fn cloak(&self, on: bool) {
+        let value = BOOL::from(on);
+        // SAFETY : attribut lu immédiatement.
+        let _ = unsafe {
+            DwmSetWindowAttribute(self.window, DWMWA_CLOAK, (&raw const value).cast(), 4)
+        };
+    }
+
+    fn hide(&mut self) {
+        // SAFETY : opérations sur notre fenêtre et nos abonnements.
+        unsafe {
+            let _ = ShowWindow(self.window, SW_HIDE);
+            for hook in self.hooks.drain(..) {
+                let _ = UnhookWinEvent(hook);
+            }
+            for timer in [TIMER_SLOW, TIMER_FOLLOW, TIMER_REFINE] {
+                let _ = KillTimer(Some(self.window), timer);
+            }
+            SetTimer(Some(self.window), TIMER_PURGE, PURGE_MS, None);
+            if self.once {
+                PostQuitMessage(0);
+            }
+        }
+        SOURCE.store(0, Ordering::Relaxed);
+        FOLLOWING.store(false, Ordering::Relaxed);
+        self.content = Content::Empty;
+        self.current = None;
+        self.hover = None;
+        self.focus = None;
+        self.drag = None;
+        self.pressed_at = None;
+        self.painter.release();
+    }
+
+    /// Longue inactivité : rendre au système cache, fabriques graphiques et tas.
+    fn rest(&mut self) {
+        self.engine.clear_cache();
+        if let Ok(painter) = Painter::new(self.window) {
+            self.painter = painter;
+        }
+        let info = HEAP_OPTIMIZE_RESOURCES_INFORMATION {
+            Version: HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION,
+            Flags: 0,
+        };
+        // SAFETY : sans tas désigné, l'appel vise tous ceux du processus.
+        let _ = unsafe {
+            HeapSetInformation(
+                None,
+                HeapOptimizeResources,
+                Some((&raw const info).cast()),
+                size_of_val(&info),
+            )
+        };
+    }
+
+    fn restore_focus(&self, id: WindowId) {
+        let source = HWND(id.0 as *mut _);
+        // SAFETY : vérifications puis activation d'une fenêtre existante.
+        unsafe {
+            // Si l'aperçu n'a jamais pris le focus, l'Explorateur l'a toujours.
+            if GetForegroundWindow() == self.window && IsWindow(Some(source)).as_bool() {
+                let _ = SetForegroundWindow(source);
+            }
+        }
+    }
+
+    /// Un aperçu furtif n'a pas de bouton dans la barre des tâches, mais reste
+    /// accessible au clavier par Alt+Tab.
+    fn leave_taskbar(&self) {
+        // SAFETY : COM est initialisé sur ce thread.
+        unsafe {
+            let bar: Result<ITaskbarList> =
+                CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER);
+            if let Ok(bar) = bar {
+                let _ = bar.HrInit().and_then(|()| bar.DeleteTab(self.window));
+            }
+        }
+    }
+
+    /// S'abonne aux changements de sélection de l'Explorateur : aucune scrutation.
+    fn follow(&mut self, source: WindowId) {
+        SOURCE.store(source.0, Ordering::Relaxed);
+        let mut process = 0;
+        // SAFETY : la fonction de rappel est statique et ne fait que poster un message.
+        unsafe {
+            GetWindowThreadProcessId(HWND(source.0 as *mut _), Some(&mut process));
+            for (first, last, process) in [
+                (EVENT_OBJECT_FOCUS, EVENT_OBJECT_SELECTIONWITHIN, process),
+                (EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY, process),
+                (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, 0),
+            ] {
+                let hook = SetWinEventHook(
+                    first,
+                    last,
+                    None,
+                    Some(on_event),
+                    process,
+                    0,
+                    WINEVENT_OUTOFCONTEXT,
+                );
+                if !hook.is_invalid() {
+                    self.hooks.push(hook);
+                }
+            }
+        }
+    }
+
+    /// Reste au-dessus de l'Explorateur, mais passe derrière les autres applications.
+    fn on_foreground(&mut self, window: HWND) {
+        if self.once || self.session.phase() == Phase::Closed || window == self.window {
+            return;
+        }
+        let explorer = explorer::is_explorer(window);
+        let after = if explorer { HWND_TOPMOST } else { window };
+        // SAFETY : change uniquement l'ordre d'empilement de notre fenêtre.
+        let _ = unsafe {
+            SetWindowPos(
+                self.window,
+                Some(after),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+        };
+        if explorer {
+            self.handle(Event::SelectionChanged);
+        }
+    }
+
+    fn trace(&mut self) {
+        let Some(start) = self.pressed_at.take() else {
+            return;
+        };
+        if self.session.phase() == Phase::Loading {
+            self.pressed_at = Some(start);
+            return;
+        }
+        // Durées seulement : ni nom ni chemin de fichier.
+        if let Some(path) = &self.trace {
+            use std::io::Write;
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            {
+                let _ = writeln!(file, "{:.1}", start.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
+    }
+
+    fn announce(&self) {
+        let title = format!("{} – {}", self.header.title, self.header.subtitle);
+        // SAFETY : chaîne valide pendant l'appel.
+        let _ = unsafe { SetWindowTextW(self.window, &wide(&title)) };
+        accessibility::changed(self.window, &self.description());
+    }
+
+    /// Ce qu'un lecteur d'écran doit pouvoir lire.
+    fn description(&self) -> String {
+        let body = match self.session.shown().map(|s| &s.outcome) {
+            Some(Ok(p)) => match &p.payload {
+                Payload::Text(t) => t.text.chars().take(4000).collect(),
+                Payload::Info(i) => i.message.clone(),
+                Payload::Listing(l) => l
+                    .entries
+                    .iter()
+                    .take(100)
+                    .map(|e| e.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                Payload::Bitmap(_) => String::new(),
+            },
+            Some(Err(e)) => e.to_string(),
+            None => String::new(),
+        };
+        format!("{}. {}. {body}", self.header.title, self.header.subtitle)
+    }
+
+    // --- Commandes -----------------------------------------------------------
+
+    fn act(&mut self, action: Action) {
+        let view = self.view();
+        match action {
+            Action::Close => self.handle(Event::Close),
+            Action::Theme => {
+                self.config.theme = if self.palette.dark {
+                    Theme::Light
+                } else {
+                    Theme::Dark
+                };
+                self.save_config();
+                self.apply_theme();
+            }
+            Action::Wrap => {
+                self.config.wrap = !self.config.wrap;
+                self.save_config();
+            }
+            Action::ZoomIn => self.zoom(1.25, (0.0, 0.0)),
+            Action::ZoomOut => self.zoom(0.8, (0.0, 0.0)),
+            Action::Rotate => {
+                if let Content::Bitmap(b) = &mut self.content {
+                    b.viewport.rotate();
+                    b.pan((0.0, 0.0), view);
+                    self.schedule_refine();
+                }
+            }
+            Action::PreviousPage | Action::NextPage => {
+                if let Content::Bitmap(b) = &self.content {
+                    let (page, last) = (b.bitmap.page, b.bitmap.pages - 1);
+                    let wanted = if action == Action::NextPage {
+                        (page + 1).min(last)
+                    } else {
+                        page.saturating_sub(1)
+                    };
+                    if wanted != page {
+                        self.handle(Event::ShowPage(wanted));
+                    }
+                }
+            }
+            Action::Download => self.handle(Event::AllowDownload),
+        }
+        self.redraw();
+    }
+
+    fn save_config(&self) {
+        // Un disque plein ou protégé ne doit pas empêcher de changer de thème.
+        let _ = self.config.save(&self.config_path);
+    }
+
+    fn zoom(&mut self, factor: f32, anchor: (f32, f32)) {
+        let view = self.view();
+        if let Content::Bitmap(b) = &mut self.content {
+            b.zoom(factor, anchor, view);
+            self.schedule_refine();
+            self.redraw();
+        }
+    }
+
+    /// Redemande des pixels une fois le zoom stabilisé.
+    fn schedule_refine(&self) {
+        // SAFETY : minuteur de notre fenêtre.
+        unsafe { SetTimer(Some(self.window), TIMER_REFINE, 180, None) };
+    }
+
+    pub fn tray_command(&mut self, command: tray::Command) {
+        match command {
+            tray::Command::Pause => keyboard::set_enabled(!keyboard::is_enabled()),
+            tray::Command::ThemeAuto => {
+                self.config.theme = Theme::Auto;
+                self.save_config();
+                self.apply_theme();
+            }
+            tray::Command::EditConfig => {
+                if !self.config_path.exists() {
+                    self.save_config();
+                }
+                let _ = std::process::Command::new("notepad.exe")
+                    .arg(&self.config_path)
+                    .spawn();
+            }
+            tray::Command::ReloadConfig => {
+                let (config, warnings) = Config::load(&self.config_path);
+                keyboard::set_shortcut(config.shortcut);
+                self.engine.set_excluded(config.excluded.clone());
+                self.config = config;
+                self.apply_theme();
+                let text = if warnings.is_empty() {
+                    "Configuration rechargée.".to_string()
+                } else {
+                    warnings.join("\n")
+                };
+                tray::notify(self.window, &text);
+            }
+            tray::Command::Autostart => {
+                let wanted = !install::autostart();
+                if let Err(e) = install::set_autostart(wanted) {
+                    tray::notify(self.window, &format!("Démarrage non modifié : {e}"));
+                }
+            }
+            // SAFETY : termine la boucle de messages de ce thread.
+            tray::Command::Quit => unsafe { PostQuitMessage(0) },
+        }
+    }
+
+    // --- Clavier et souris ---------------------------------------------------
+
+    fn key(&mut self, key: VIRTUAL_KEY) -> bool {
+        // SAFETY : lecture de l'état des modificateurs pour le message courant.
+        let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(i32::from(k.0)) < 0 };
+        let pressed = Shortcut {
+            key: key.0,
+            ctrl: down(VK_CONTROL),
+            alt: down(VK_MENU),
+            shift: down(VK_SHIFT),
+        };
+        if key == VK_TAB {
+            self.cycle_focus(pressed.shift);
+            return true;
+        }
+        if matches!(key, VK_RETURN | VK_SPACE) {
+            if let Some(action) = self.focus {
+                self.act(action);
+                return true;
+            }
+            if key == VK_RETURN {
+                if matches!(&self.content, Content::Info(i) if i.download) {
+                    self.act(Action::Download);
+                }
+                return true;
+            }
+        }
+        if key == VK_ESCAPE || key == VK_SPACE || pressed == self.config.shortcut {
+            self.act(Action::Close);
+            return true;
+        }
+        let (view, cell, scale) = (self.view(), self.cell(), self.scale());
+        if let Content::Bitmap(b) = &mut self.content {
+            let step = 60.0 * scale;
+            let zoomed = b.viewport.zoom > 1.0;
+            match key {
+                VK_NEXT => self.act(Action::NextPage),
+                VK_PRIOR => self.act(Action::PreviousPage),
+                VK_RIGHT if !zoomed => self.act(Action::NextPage),
+                VK_LEFT if !zoomed => self.act(Action::PreviousPage),
+                VK_RIGHT => b.pan((-step, 0.0), view),
+                VK_LEFT => b.pan((step, 0.0), view),
+                VK_DOWN => b.pan((0.0, -step), view),
+                VK_UP => b.pan((0.0, step), view),
+                _ => return false,
+            }
+            self.redraw();
+            return true;
+        }
+        let page = self.content.page_rows(view, cell, scale);
+        let rows = match key {
+            VK_DOWN => 1.0,
+            VK_UP => -1.0,
+            VK_NEXT => page,
+            VK_PRIOR => -page,
+            VK_HOME => f32::NEG_INFINITY,
+            VK_END => f32::MAX,
+            VK_RIGHT | VK_LEFT => {
+                let columns = if key == VK_RIGHT { 8.0 } else { -8.0 };
+                if !self.config.wrap && self.content.shift_by(columns) {
+                    self.redraw();
+                }
+                return true;
+            }
+            _ => return false,
+        };
+        if self.content.scroll_by(rows, view, cell, scale) {
+            self.redraw();
+        }
+        true
+    }
+
+    /// Commandes désignées par leur caractère, donc indépendantes de la disposition.
+    fn character(&mut self, c: char) {
+        let bitmap = matches!(self.content, Content::Bitmap(_));
+        match c.to_ascii_lowercase() {
+            '+' | '=' if bitmap => self.act(Action::ZoomIn),
+            '-' if bitmap => self.act(Action::ZoomOut),
+            '0' if bitmap => self.zoom(0.0, (0.0, 0.0)),
+            'r' if bitmap => self.act(Action::Rotate),
+            'w' if matches!(self.content, Content::Text(_)) => self.act(Action::Wrap),
+            't' => self.act(Action::Theme),
+            _ => {}
+        }
+    }
+
+    fn cycle_focus(&mut self, back: bool) {
+        let actions: Vec<_> = self
+            .buttons
+            .iter()
+            .filter(|b| b.enabled)
+            .map(|b| b.action)
+            .collect();
+        if actions.is_empty() {
+            return;
+        }
+        let count = actions.len();
+        let at = self
+            .focus
+            .and_then(|f| actions.iter().position(|a| *a == f));
+        let next = match (at, back) {
+            (None, false) => 0,
+            (None, true) => count - 1,
+            (Some(i), false) => (i + 1) % count,
+            (Some(i), true) => (i + count - 1) % count,
+        };
+        self.focus = Some(actions[next]);
+        if let Some(b) = self.buttons.iter().find(|b| Some(b.action) == self.focus) {
+            accessibility::changed(self.window, b.label);
+        }
+        self.redraw();
+    }
+
+    fn button_at(&self, x: f32, y: f32) -> Option<Action> {
+        self.buttons
+            .iter()
+            .find(|b| b.enabled && inside(&b.rect, x, y))
+            .map(|b| b.action)
+    }
+
+    fn mouse_move(&mut self, x: f32, y: f32) {
+        let (view, cell, scale) = (self.view(), self.cell(), self.scale());
+        match self.drag {
+            Some(Drag::Scroll(grip)) => {
+                if let Some(bar) = self.content.scrollbar(view, cell, scale) {
+                    let free =
+                        (bar.track.bottom - bar.track.top) - (bar.thumb.bottom - bar.thumb.top);
+                    let position = (y - grip - bar.track.top) / free.max(1.0) * bar.max;
+                    self.content.scroll_to(position, view, cell, scale);
+                    self.redraw();
+                }
+            }
+            Some(Drag::Pan(last)) => {
+                if let Content::Bitmap(b) = &mut self.content {
+                    b.pan((x - last.0, y - last.1), view);
+                }
+                self.drag = Some(Drag::Pan((x, y)));
+                self.redraw();
+            }
+            None => {
+                let hover = self.button_at(x, y);
+                if hover != self.hover {
+                    self.hover = hover;
+                    self.redraw();
+                }
+                let mut track = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: self.window,
+                    dwHoverTime: 0,
+                };
+                // SAFETY : structure locale.
+                let _ = unsafe { TrackMouseEvent(&mut track) };
+            }
+        }
+    }
+
+    fn mouse_down(&mut self, x: f32, y: f32) {
+        self.focus = None;
+        if let Some(action) = self.button_at(x, y) {
+            self.act(action);
+            return;
+        }
+        let (view, cell, scale) = (self.view(), self.cell(), self.scale());
+        if let Some(bar) = self.content.scrollbar(view, cell, scale) {
+            if inside(&bar.track, x, y) {
+                let grip = if inside(&bar.thumb, x, y) {
+                    y - bar.thumb.top
+                } else {
+                    (bar.thumb.bottom - bar.thumb.top) / 2.0
+                };
+                self.drag = Some(Drag::Scroll(grip));
+                self.mouse_move(x, y);
+            }
+        } else if matches!(self.content, Content::Bitmap(_)) && inside(&view, x, y) {
+            self.drag = Some(Drag::Pan((x, y)));
+        }
+        if self.drag.is_some() {
+            // SAFETY : capture libérée au relâchement du bouton.
+            unsafe { SetCapture(self.window) };
+        }
+    }
+
+    fn wheel(&mut self, notches: f32, x: f32, y: f32, flags: u32) {
+        let (view, cell, scale) = (self.view(), self.cell(), self.scale());
+        let ctrl = flags & MK_CONTROL.0 != 0;
+        let shift = flags & MK_SHIFT.0 != 0;
+        if let Content::Bitmap(b) = &mut self.content {
+            let document = b.bitmap.pages > 1;
+            if ctrl || !document {
+                let anchor = (
+                    x - (view.left + view.right) / 2.0,
+                    y - (view.top + view.bottom) / 2.0,
+                );
+                self.zoom(1.2f32.powf(notches), anchor);
+            } else if b.viewport.zoom > 1.0 {
+                b.pan((0.0, notches * 90.0 * scale), view);
+                self.redraw();
+            } else if notches.abs() >= 1.0 {
+                self.act(if notches < 0.0 {
+                    Action::NextPage
+                } else {
+                    Action::PreviousPage
+                });
+            }
+            return;
+        }
+        let moved = if shift && !self.config.wrap {
+            self.content.shift_by(-notches * 8.0)
+        } else {
+            let mut lines = 3u32;
+            // SAFETY : lit un réglage système dans une variable locale.
+            let _ = unsafe {
+                SystemParametersInfoW(
+                    SPI_GETWHEELSCROLLLINES,
+                    0,
+                    Some((&raw mut lines).cast()),
+                    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+                )
+            };
+            let page = self.content.page_rows(view, cell, scale);
+            let rows = (lines as f32).min(page);
+            self.content.scroll_by(-notches * rows, view, cell, scale)
+        };
+        if moved {
+            self.redraw();
+        }
+    }
+
+    /// Zones de redimensionnement et de déplacement d'une fenêtre sans barre de titre.
+    fn hit_test(&self, x: f32, y: f32) -> u32 {
+        let (w, h) = self.client();
+        let s = self.scale();
+        let edge = 6.0 * s;
+        // SAFETY : lecture de l'état de notre fenêtre.
+        if !unsafe { IsZoomed(self.window) }.as_bool() {
+            let horizontal = if x < edge {
+                1
+            } else if x >= w - edge {
+                2
+            } else {
+                0
+            };
+            let vertical = if y < edge {
+                3
+            } else if y >= h - edge {
+                6
+            } else {
+                0
+            };
+            // HTLEFT = 10, HTRIGHT = 11, HTTOP = 12 … HTBOTTOMRIGHT = 17.
+            if horizontal + vertical > 0 {
+                return 9 + horizontal + vertical;
+            }
+        }
+        if y < HEADER * s && self.button_at(x, y).is_none() {
+            HTCAPTION
+        } else {
+            HTCLIENT
+        }
+    }
+
+    // --- Dessin --------------------------------------------------------------
+
+    /// Boutons de l'en-tête, de droite à gauche, puis bouton central éventuel.
+    fn arrange(&mut self) -> Option<(Area, String)> {
+        let s = self.scale();
+        let (width, _) = self.client();
+        let mut x = width - 10.0 * s;
+        let mut buttons = Vec::new();
+        let mut add = |action, glyph, label, enabled| {
+            let size = 36.0 * s;
+            let top = (HEADER * s - size) / 2.0;
+            buttons.push(Button {
+                action,
+                rect: area(x - size, top, x, top + size),
+                glyph,
+                label,
+                enabled,
+            });
+            x -= size + 2.0 * s;
+            x
+        };
+        add(Action::Close, "\u{E8BB}", "Fermer (Échap)", true);
+        add(Action::Theme, "\u{E793}", "Changer de thème (T)", true);
+        let mut pages = None;
+        match &self.content {
+            Content::Text(_) => {
+                add(Action::Wrap, "\u{E751}", "Retour à la ligne (W)", true);
+            }
+            Content::Bitmap(b) => {
+                add(Action::Rotate, "\u{E7AD}", "Pivoter (R)", true);
+                let max = rquicklook::layout::Viewport::MAX_ZOOM;
+                let zoom = b.viewport.zoom;
+                add(Action::ZoomIn, "\u{E8A3}", "Agrandir (+)", zoom < max);
+                let left = add(Action::ZoomOut, "\u{E71F}", "Réduire (-)", zoom > 1.0);
+                let (page, count) = (b.bitmap.page, b.bitmap.pages);
+                if count > 1 {
+                    add(
+                        Action::NextPage,
+                        "\u{E76C}",
+                        "Page suivante (→)",
+                        page + 1 < count,
+                    );
+                    let text = format!("{} / {count}", page + 1);
+                    let room = (16.0 + 8.0 * text.len() as f32) * s;
+                    // Le numéro occupe la place entre les deux flèches.
+                    let right = left - 38.0 * s;
+                    pages = Some((area(right - room, 0.0, right, HEADER * s), text));
+                }
+            }
+            _ => {}
+        }
+        if let Some((label, _)) = &pages {
+            let size = 36.0 * s;
+            let top = (HEADER * s - size) / 2.0;
+            buttons.push(Button {
+                action: Action::PreviousPage,
+                rect: area(label.left - size, top, label.left, top + size),
+                glyph: "\u{E76B}",
+                label: "Page précédente (←)",
+                enabled: matches!(&self.content, Content::Bitmap(b) if b.bitmap.page > 0),
+            });
+        }
+        // Ordre de tabulation : de gauche à droite.
+        buttons.reverse();
+        if matches!(&self.content, Content::Info(i) if i.download) {
+            let view = self.view();
+            let middle = view.right / 2.0;
+            buttons.insert(
+                0,
+                Button {
+                    action: Action::Download,
+                    rect: area(
+                        middle - 120.0 * s,
+                        view.bottom - 56.0 * s,
+                        middle + 120.0 * s,
+                        view.bottom - 18.0 * s,
+                    ),
+                    glyph: "",
+                    label: "Télécharger et afficher",
+                    enabled: true,
+                },
+            );
+        }
+        self.buttons = buttons;
+        if self
+            .focus
+            .is_some_and(|f| !self.buttons.iter().any(|b| b.action == f && b.enabled))
+        {
+            self.focus = None;
+        }
+        pages
+    }
+
+    fn paint(&mut self) {
+        let pages = self.arrange();
+        let view = self.view();
+        let (scale, palette, wrap) = (self.scale(), self.palette, self.config.wrap);
+        let Self {
+            painter,
+            content,
+            header,
+            buttons,
+            hover,
+            focus,
+            truncated,
+            ..
+        } = self;
+        let zoom = match content {
+            Content::Bitmap(b) => format!("{} % · ", b.percent(view)),
+            _ => String::new(),
+        };
+        let result = painter.frame(palette, scale, |c| {
+            content.draw(c, view, wrap)?;
+            draw_header(c, header, &zoom, buttons, pages.as_ref());
+            if *truncated {
+                let (w, h) = c.size();
+                let bar = area(0.0, h - NOTICE * scale, w, h);
+                c.fill(bar, palette.header);
+                let text = "Extrait : la suite du contenu n’est pas affichée.";
+                c.text(text, bar, Style::Small, Align::Center, palette.muted);
+            }
+            for button in buttons.iter() {
+                let hovered = *hover == Some(button.action);
+                draw_button(c, button, hovered, *focus == Some(button.action));
+            }
+            let hint = buttons
+                .iter()
+                .find(|b| !b.glyph.is_empty() && *hover == Some(b.action));
+            if let Some(button) = hint {
+                draw_hint(c, button);
+            }
+            Ok(())
+        });
+        // Une cible graphique perdue deux fois de suite : réessayer au prochain dessin.
+        if result.is_err() {
+            self.painter.release();
+        }
+        // SAFETY : la zone vient d'être dessinée.
+        let _ = unsafe { ValidateRect(Some(self.window), None) };
+    }
+}
+
+fn inside(r: &Area, x: f32, y: f32) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
+fn draw_header(
+    c: &Canvas,
+    header: &Header,
+    zoom: &str,
+    buttons: &[Button],
+    pages: Option<&(Area, String)>,
+) {
+    let s = c.scale;
+    let (w, _) = c.size();
+    c.fill(area(0.0, 0.0, w, HEADER * s), c.palette.header);
+    let edge = HEADER * s;
+    c.fill(area(0.0, edge - 1.0, w, edge), c.palette.line);
+    let icon = area(18.0 * s, 0.0, 42.0 * s, edge);
+    c.text(
+        header.glyph,
+        icon,
+        Style::Icon,
+        Align::Left,
+        c.palette.accent,
+    );
+    // Les boutons de l'en-tête bornent le titre à droite.
+    let right = buttons
+        .iter()
+        .filter(|b| !b.glyph.is_empty())
+        .map(|b| b.rect.left)
+        .fold(w, f32::min)
+        - 10.0 * s;
+    let left = 48.0 * s;
+    let title = area(left, 9.0 * s, right, 31.0 * s);
+    c.text(
+        &header.title,
+        title,
+        Style::Title,
+        Align::Left,
+        c.palette.text,
+    );
+    let subtitle = format!("{zoom}{}", header.subtitle);
+    let below = area(left, 30.0 * s, right, 48.0 * s);
+    c.text(&subtitle, below, Style::Small, Align::Left, c.palette.muted);
+    if let Some((rect, text)) = pages {
+        c.text(text, *rect, Style::Small, Align::Center, c.palette.text);
+    }
+}
+
+fn draw_button(c: &Canvas, button: &Button, hovered: bool, focused: bool) {
+    let s = c.scale;
+    let p = &c.palette;
+    if button.glyph.is_empty() {
+        c.round(button.rect, 8.0 * s, p.accent);
+        c.text(
+            button.label,
+            button.rect,
+            Style::Body,
+            Align::Center,
+            p.background,
+        );
+    } else {
+        if hovered {
+            c.round(button.rect, 6.0 * s, p.hover);
+        }
+        let mut color = p.text;
+        if !button.enabled {
+            color.a = 0.3;
+        }
+        c.text(button.glyph, button.rect, Style::Icon, Align::Center, color);
+    }
+    if focused {
+        let r = button.rect;
+        let ring = area(r.left + s, r.top + s, r.right - s, r.bottom - s);
+        let color = if button.glyph.is_empty() {
+            p.text
+        } else {
+            p.accent
+        };
+        c.outline(ring, 6.0 * s, 2.0 * s, color);
+    }
+}
+
+fn draw_hint(c: &Canvas, button: &Button) {
+    let s = c.scale;
+    let (w, _) = c.size();
+    let width = c.measure(button.label, Style::Small) + 20.0 * s;
+    let middle = (button.rect.left + button.rect.right) / 2.0;
+    let left = (middle - width / 2.0).min(w - width - 6.0 * s).max(0.0);
+    let top = HEADER * s + 6.0 * s;
+    let rect = area(left, top, left + width, top + 26.0 * s);
+    c.round(rect, 6.0 * s, c.palette.header);
+    c.outline(rect, 6.0 * s, s, c.palette.line);
+    c.text(
+        button.label,
+        rect,
+        Style::Small,
+        Align::Center,
+        c.palette.text,
+    );
+}
+
+fn describe(preview: &Preview) -> Header {
+    let mut parts: Vec<String> = Vec::new();
+    match &preview.payload {
+        Payload::Text(t) => {
+            parts.push(t.language.label().into());
+            parts.push(t.encoding.into());
+        }
+        Payload::Bitmap(b) => match preview.kind {
+            Kind::Pdf => parts.push(format!("PDF · {} page{}", b.pages, plural(b.pages.into()))),
+            Kind::Thumbnail => parts.push("Vignette".into()),
+            _ => parts.push(format!("{} × {}", b.source.0, b.source.1)),
+        },
+        Payload::Listing(l) => {
+            parts.push(format!("{} élément{}", l.total, plural(l.total)));
+        }
+        Payload::Info(_) => {}
+    }
+    if let Some(size) = preview.details.size {
+        parts.push(human_size(size));
+    }
+    if let Some(date) = preview.details.modified.and_then(install::local_date) {
+        parts.push(date);
+    }
+    Header {
+        title: preview.details.name.clone(),
+        subtitle: parts.join(" · "),
+        glyph: glyph(preview.kind),
+    }
+}
+
+fn plural(count: u64) -> &'static str {
+    if count > 1 {
+        "s"
+    } else {
+        ""
+    }
+}
+
+fn details(preview: &Preview) -> Vec<(String, String)> {
+    let mut rows = Vec::new();
+    if let Some(size) = preview.details.size {
+        rows.push(("Taille".into(), human_size(size)));
+    }
+    if let Some(date) = preview.details.modified.and_then(install::local_date) {
+        rows.push(("Modifié".into(), date));
+    }
+    rows
+}
+
+fn high_contrast() -> bool {
+    let mut info = HIGHCONTRASTW {
+        cbSize: size_of::<HIGHCONTRASTW>() as u32,
+        ..Default::default()
+    };
+    // SAFETY : structure locale de la taille annoncée.
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            info.cbSize,
+            Some((&raw mut info).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    }
+    .is_ok()
+        && info.dwFlags.contains(HCF_HIGHCONTRASTON)
+}
+
+fn system_is_light() -> bool {
+    let (mut value, mut size) = (0u32, 4u32);
+    // SAFETY : tampon de quatre octets pour une valeur DWORD.
+    let result = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&raw mut value).cast()),
+            Some(&mut size),
+        )
+    };
+    result.is_ok() && value != 0
+}
+
+/// Notifications de l'Explorateur : relayées sans lire quoi que ce soit ici.
+unsafe extern "system" fn on_event(
+    _: HWINEVENTHOOK,
+    event: u32,
+    window: HWND,
+    object: i32,
+    _: i32,
+    _: u32,
+    _: u32,
+) {
+    match event {
+        EVENT_SYSTEM_FOREGROUND => post(WM_FOREGROUND, window.0 as isize),
+        EVENT_OBJECT_DESTROY => {
+            let source = SOURCE.load(Ordering::Relaxed);
+            if object == OBJID_WINDOW.0 && window.0 as isize == source {
+                post(WM_SOURCE_GONE, source);
+            }
+        }
+        _ => post(WM_FOLLOW, 0),
+    }
+}
+
+fn point(lparam: LPARAM) -> (f32, f32) {
+    (
+        f32::from(lparam.0 as i16),
+        f32::from((lparam.0 >> 16) as i16),
+    )
+}
+
+unsafe extern "system" fn procedure(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let default = || unsafe { DefWindowProcW(window, message, wparam, lparam) };
+    let to_client = |x: f32, y: f32| {
+        let mut p = POINT {
+            x: x as i32,
+            y: y as i32,
+        };
+        // SAFETY : structure locale.
+        let _ = unsafe { ScreenToClient(window, &mut p) };
+        (p.x as f32, p.y as f32)
+    };
+    let handled = match message {
+        WM_NCCALCSIZE if wparam.0 != 0 => {
+            // Toute la fenêtre devient zone cliente. Agrandie, elle déborde de
+            // l'écran de l'épaisseur du cadre : la retirer.
+            unsafe {
+                if IsZoomed(window).as_bool() {
+                    let dpi = GetDpiForWindow(window);
+                    let frame = GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi)
+                        + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                    let rect = &mut (*(lparam.0 as *mut NCCALCSIZE_PARAMS)).rgrc[0];
+                    rect.left += frame;
+                    rect.top += frame;
+                    rect.right -= frame;
+                    rect.bottom -= frame;
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_NCACTIVATE => {
+            // -1 : ne pas laisser Windows redessiner une bordure par-dessus la nôtre.
+            return unsafe { DefWindowProcW(window, message, wparam, LPARAM(-1)) };
+        }
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_NCHITTEST => {
+            let (x, y) = point(lparam);
+            let (x, y) = to_client(x, y);
+            return with_app(|app| LRESULT(app.hit_test(x, y) as isize)).unwrap_or_else(default);
+        }
+        WM_GETOBJECT => {
+            return accessibility::answer(window, wparam, lparam).unwrap_or_else(default)
+        }
+        WM_PAINT => with_app(App::paint),
+        WM_WAKE => with_app(App::drain),
+        WM_FOLLOW => {
+            // Une lecture déjà prévue absorbe la rafale ; la reporter figerait
+            // l'aperçu tant qu'une flèche reste enfoncée.
+            if !FOLLOWING.swap(true, Ordering::Relaxed) {
+                unsafe { SetTimer(Some(window), TIMER_FOLLOW, FOLLOW_MS, None) };
+            }
+            Some(())
+        }
+        WM_FOREGROUND => with_app(|app| app.on_foreground(HWND(lparam.0 as *mut _))),
+        WM_SOURCE_GONE => with_app(|app| app.handle(Event::SourceGone(WindowId(lparam.0)))),
+        WM_TIMER => {
+            if wparam.0 != 0 {
+                let _ = unsafe { KillTimer(Some(window), wparam.0) };
+            }
+            with_app(|app| match wparam.0 {
+                TIMER_SLOW => app.handle_slow(),
+                TIMER_FOLLOW => {
+                    FOLLOWING.store(false, Ordering::Relaxed);
+                    app.handle(Event::SelectionChanged);
+                }
+                TIMER_PURGE => app.rest(),
+                TIMER_REFINE => {
+                    let view = app.view();
+                    if let Content::Bitmap(b) = &mut app.content {
+                        if let Some(edge) = b.refinement(view) {
+                            app.handle(Event::Refine(edge));
+                        }
+                    }
+                }
+                _ => {}
+            })
+        }
+        WM_KEYDOWN => match with_app(|app| app.key(VIRTUAL_KEY(wparam.0 as u16))) {
+            Some(true) => Some(()),
+            _ => None,
+        },
+        WM_CHAR => with_app(|app| {
+            if let Some(c) = char::from_u32(wparam.0 as u32) {
+                app.character(c);
+            }
+        }),
+        WM_MOUSEMOVE => {
+            let (x, y) = point(lparam);
+            with_app(|app| app.mouse_move(x, y))
+        }
+        WM_MOUSELEAVE => with_app(|app| {
+            if app.hover.take().is_some() {
+                app.redraw();
+            }
+        }),
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+            let (x, y) = point(lparam);
+            with_app(|app| app.mouse_down(x, y))
+        }
+        WM_LBUTTONUP => {
+            with_app(|app| app.drag = None);
+            let _ = unsafe { ReleaseCapture() };
+            Some(())
+        }
+        WM_CAPTURECHANGED => with_app(|app| app.drag = None),
+        WM_MOUSEWHEEL => {
+            let (x, y) = point(lparam);
+            let (x, y) = to_client(x, y);
+            let notches = f32::from((wparam.0 >> 16) as i16) / WHEEL_DELTA as f32;
+            with_app(|app| app.wheel(notches, x, y, wparam.0 as u32 & 0xFFFF))
+        }
+        WM_EXITSIZEMOVE => with_app(|app| {
+            app.placed = true;
+            app.schedule_refine();
+        }),
+        WM_DPICHANGED => {
+            // SAFETY : Windows fournit le rectangle conseillé pour la nouvelle échelle.
+            unsafe {
+                let r = &*(lparam.0 as *const RECT);
+                let _ = SetWindowPos(
+                    window,
+                    None,
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            with_app(|app| app.redraw())
+        }
+        WM_SETTINGCHANGE | WM_THEMECHANGED | WM_SYSCOLORCHANGE => with_app(App::apply_theme),
+        WM_CLOSE => with_app(|app| app.handle(Event::Close)),
+        install::WM_QUIT_REQUEST => {
+            unsafe { PostQuitMessage(0) };
+            Some(())
+        }
+        WM_TRAY => {
+            // Le menu pompe des messages : ne rien emprunter pendant qu'il est ouvert.
+            if let Some(command) = tray::on_message(window, lparam) {
+                with_app(|app| app.tray_command(command));
+            }
+            Some(())
+        }
+        m if m == tray::taskbar_created() => {
+            if keyboard::is_running() {
+                tray::add(window);
+            }
+            Some(())
+        }
+        _ => None,
+    };
+    match handled {
+        Some(()) => LRESULT(0),
+        None => default(),
+    }
+}
+
+impl App {
+    fn handle_slow(&mut self) {
+        if let Some(generation) = self.session.loading_generation() {
+            self.handle(Event::StillLoading(generation));
+        }
+    }
+}

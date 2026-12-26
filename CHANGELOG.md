@@ -1,0 +1,22 @@
+# Journal des versions
+
+Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/). Versions selon [SemVer](https://semver.org/lang/fr/).
+
+## [0.2.0] - 2026-12-26
+
+Première version publique.
+
+### Ajouté
+
+- Aperçu avec Espace depuis l’Explorateur et le bureau, suivi de la sélection, fermeture avec Échap.
+- Texte et code colorés, images, PDF, sommaire des archives ZIP, dossiers, vignettes Windows.
+- Décodage des images, PDF et vignettes dans un processus isolé.
+- Accord demandé avant de télécharger un fichier présent en ligne uniquement.
+- Thèmes clair, sombre et contraste élevé. Raccourci, dossiers exclus et cache configurables.
+- Programmes d’installation et archives portables pour x64, ARM64 et x86.
+
+### Corrigé
+
+- La démonstration web ne retient plus Espace sur les boutons et les champs.
+
+[0.2.0]: https://github.com/WinstoneDev/RQuickLook/releases/tag/v0.2.0

@@ -1,0 +1,34 @@
+name: Problème
+description: Quelque chose ne fonctionne pas comme prévu
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: Que se passe-t-il ?
+      description: Ce que vous faites, ce que vous attendez, ce que vous voyez. Sans données privées.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version de RQuickLook
+      placeholder: 0.2.0, setup x64
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Version de Windows
+      description: Commande « winver »
+    validations:
+      required: true
+  - type: input
+    id: file
+    attributes:
+      label: Type et taille du fichier concerné
+  - type: input
+    id: screens
+    attributes:
+      label: Écrans et mise à l’échelle
+      placeholder: 2 écrans, 100 % et 150 %

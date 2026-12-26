@@ -1,0 +1,143 @@
+//! Icône et menu de la zone de notification.
+use crate::paint::wide;
+use crate::{install, keyboard, window};
+use std::sync::OnceLock;
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Shell::{
+    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NOTIFYICONDATAW,
+};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+#[derive(Clone, Copy)]
+pub enum Command {
+    Pause = 1,
+    ThemeAuto,
+    EditConfig,
+    ReloadConfig,
+    Autostart,
+    Quit,
+}
+
+const COMMANDS: [Command; 6] = [
+    Command::Pause,
+    Command::ThemeAuto,
+    Command::EditConfig,
+    Command::ReloadConfig,
+    Command::Autostart,
+    Command::Quit,
+];
+
+/// Icône embarquée par build.rs, sinon celle de Windows.
+pub fn icon(small: bool) -> HICON {
+    let metric = if small { SM_CXSMICON } else { SM_CXICON };
+    // SAFETY : ressource du module courant, partagée et donc jamais libérée.
+    unsafe {
+        let size = GetSystemMetrics(metric);
+        GetModuleHandleW(None)
+            .and_then(|module| {
+                LoadImageW(
+                    Some(module.into()),
+                    PCWSTR(1 as _),
+                    IMAGE_ICON,
+                    size,
+                    size,
+                    LR_SHARED,
+                )
+            })
+            .map(|handle| HICON(handle.0))
+            .or_else(|_| LoadIconW(None, IDI_APPLICATION))
+            .unwrap_or_default()
+    }
+}
+
+/// L'Explorateur diffuse ce message quand il redémarre : l'icône est à remettre.
+pub fn taskbar_created() -> u32 {
+    static MESSAGE: OnceLock<u32> = OnceLock::new();
+    // SAFETY : enregistrement idempotent d'un nom de message.
+    *MESSAGE.get_or_init(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) })
+}
+
+fn data(window: HWND) -> NOTIFYICONDATAW {
+    NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: window,
+        uID: 1,
+        ..Default::default()
+    }
+}
+
+/// Texte de longueur fixe terminé par zéro. Renvoyé par valeur : en 32 bits, la
+/// structure de Windows est compactée et interdit d'emprunter ses champs.
+fn fixed<const N: usize>(text: &str) -> [u16; N] {
+    let mut out = [0; N];
+    for (slot, unit) in out[..N - 1].iter_mut().zip(text.encode_utf16()) {
+        *slot = unit;
+    }
+    out
+}
+
+pub fn add(window: HWND) {
+    let mut d = data(window);
+    d.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    d.uCallbackMessage = window::WM_TRAY;
+    d.hIcon = icon(true);
+    d.szTip = fixed("RQuickLook");
+    // SAFETY : structure locale complète.
+    let _ = unsafe { Shell_NotifyIconW(NIM_ADD, &d) };
+}
+
+pub fn remove(window: HWND) {
+    // SAFETY : structure locale complète.
+    let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &data(window)) };
+}
+
+pub fn notify(window: HWND, text: &str) {
+    let mut d = data(window);
+    d.uFlags = NIF_INFO;
+    d.dwInfoFlags = NIIF_INFO;
+    d.szInfoTitle = fixed("RQuickLook");
+    d.szInfo = fixed(text);
+    // SAFETY : structure locale complète.
+    let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &d) };
+}
+
+/// Ouvre le menu sur clic. Bloque jusqu'au choix en pompant les messages.
+pub fn on_message(window: HWND, lparam: LPARAM) -> Option<Command> {
+    if !matches!(
+        lparam.0 as u32,
+        WM_RBUTTONUP | WM_LBUTTONUP | WM_CONTEXTMENU
+    ) {
+        return None;
+    }
+    // SAFETY : le menu est détruit après usage.
+    unsafe {
+        let menu = CreatePopupMenu().ok()?;
+        for command in COMMANDS {
+            let (label, checked) = match command {
+                Command::Pause => ("Aperçu actif dans l’Explorateur", keyboard::is_enabled()),
+                Command::ThemeAuto => ("Suivre le thème de Windows", false),
+                Command::EditConfig => ("Modifier la configuration…", false),
+                Command::ReloadConfig => ("Recharger la configuration", false),
+                Command::Autostart => ("Lancer au démarrage de Windows", install::autostart()),
+                Command::Quit => ("Quitter", false),
+            };
+            if matches!(command, Command::ThemeAuto | Command::Quit) {
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+            }
+            let flags = if checked { MF_CHECKED } else { MF_UNCHECKED };
+            let _ = AppendMenuW(menu, MF_STRING | flags, command as usize, &wide(label));
+        }
+        let mut at = POINT::default();
+        let _ = GetCursorPos(&mut at);
+        // Sans activation préalable, un clic ailleurs ne fermerait pas le menu.
+        let _ = SetForegroundWindow(window);
+        let flags = TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON;
+        let chosen = TrackPopupMenu(menu, flags, at.x, at.y, None, window, None);
+        let _ = PostMessageW(Some(window), WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(menu);
+        COMMANDS.into_iter().find(|c| *c as i32 == chosen.0)
+    }
+}

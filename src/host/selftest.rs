@@ -1,0 +1,154 @@
+//! `--self-test` : vérifie sur cette machine que le confinement est réel.
+//!
+//! Le mode `--worker probe` exécute, depuis le processus confiné, des actions
+//! qui doivent échouer. Il n'existe que pour ce contrôle.
+use crate::sandbox::{Child, Sandbox};
+use rquicklook::preview::{PreviewError, Request};
+use rquicklook::provider::{Budget, CancelToken, DecodeMode, Decoder, Source};
+use rquicklook::sniff::Format;
+use std::io::{Read, Write};
+use std::path::Path;
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Security::{
+    GetSidSubAuthority, GetTokenInformation, TokenIntegrityLevel, TOKEN_MANDATORY_LABEL,
+    TOKEN_QUERY,
+};
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+pub fn main() -> i32 {
+    match run() {
+        Ok(report) => {
+            print!("{report}");
+            i32::from(["autorise", "ECHEC"].iter().any(|bad| report.contains(bad)))
+        }
+        Err(e) => {
+            println!("ECHEC : {e}");
+            1
+        }
+    }
+}
+
+fn run() -> std::io::Result<String> {
+    let folder = std::env::temp_dir().join(format!("rquicklook-selftest-{}", std::process::id()));
+    std::fs::create_dir_all(&folder)?;
+    let result = checks(&folder);
+    let _ = std::fs::remove_dir_all(&folder);
+    result
+}
+
+fn checks(folder: &Path) -> std::io::Result<String> {
+    let image = folder.join("a.bmp");
+    let mut bmp =
+        b"BM\0\0\0\0\0\0\0\0\x36\0\0\0\x28\0\0\0\x01\0\0\0\x01\0\0\0\x01\0\x18\0".to_vec();
+    bmp.resize(58, 0);
+    std::fs::write(&image, bmp)?;
+
+    let decode = |mode, budget: Budget, cancel: &CancelToken| {
+        let source = Source {
+            path: image.clone(),
+            file: std::fs::File::open(&image)?,
+            size: 58,
+            head: Vec::new(),
+            format: Format::Bmp,
+        };
+        let request = Request {
+            generation: 1,
+            path: image.clone(),
+            page: 0,
+            max_edge: 100,
+            allow_download: false,
+        };
+        std::io::Result::Ok(Sandbox.decode(mode, &source, &request, &budget, cancel))
+    };
+    let mut report = String::new();
+    let start = Instant::now();
+    let decoded = decode(
+        DecodeMode::Image,
+        Budget::default(),
+        &CancelToken::default(),
+    )?;
+    let elapsed = start.elapsed();
+    report += &match decoded {
+        Ok(_) => format!("decodage: ok ({} ms)\n", elapsed.as_millis()),
+        Err(e) => format!("decodage: ECHEC {e}\n"),
+    };
+
+    let target = folder.join("interdit.txt");
+    let input = std::fs::File::open(&image)?;
+    let args = ["probe".to_string(), target.display().to_string()];
+    let mut child = Child::start(&args, &input).map_err(std::io::Error::other)?;
+    if let Some(mut output) = child.output.take() {
+        output.read_to_string(&mut report)?;
+    }
+
+    // Un processus qui ne répond jamais doit être arrêté, pas attendu.
+    let hang = |time, cancel: &CancelToken| {
+        let budget = Budget {
+            time,
+            ..Budget::default()
+        };
+        Child::start(&["hang".into()], &input)
+            .map_err(std::io::Error::other)
+            .map(|child| child.wait(&budget, cancel))
+    };
+    report += match hang(Duration::from_millis(100), &CancelToken::default())? {
+        Err(PreviewError::LimitReached) => "delai: interrompu\n",
+        _ => "delai: ECHEC\n",
+    };
+    let cancel = CancelToken::default();
+    cancel.cancel();
+    report += match hang(Duration::from_secs(60), &cancel)? {
+        Err(PreviewError::Cancelled) => "annulation: interrompue\n",
+        _ => "annulation: ECHEC\n",
+    };
+    Ok(report)
+}
+
+/// Exécuté dans le processus confiné.
+pub fn probe(target: &str) -> i32 {
+    let mut out = std::io::stdout().lock();
+    let level = integrity().unwrap_or(u32::MAX);
+    let _ = writeln!(
+        out,
+        "integrite: {}",
+        if level <= 0x1000 { "basse" } else { "ECHEC" }
+    );
+    let written = std::fs::write(target, b"x").is_ok();
+    let _ = writeln!(
+        out,
+        "ecriture utilisateur: {}",
+        if written { "autorisee" } else { "refusee" }
+    );
+    let spawned = std::process::Command::new("cmd.exe")
+        .args(["/c", "exit"])
+        .status()
+        .is_ok();
+    let _ = writeln!(
+        out,
+        "processus enfant: {}",
+        if spawned { "autorise" } else { "refuse" }
+    );
+    0
+}
+
+fn integrity() -> windows::core::Result<u32> {
+    // SAFETY : le tampon aligné est assez grand pour l'étiquette et son SID.
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)?;
+        let mut buffer = [0u64; 16];
+        let mut length = 0;
+        let result = GetTokenInformation(
+            token,
+            TokenIntegrityLevel,
+            Some(buffer.as_mut_ptr().cast()),
+            size_of_val(&buffer) as u32,
+            &mut length,
+        );
+        let _ = CloseHandle(token);
+        result?;
+        let label = &*buffer.as_ptr().cast::<TOKEN_MANDATORY_LABEL>();
+        Ok(*GetSidSubAuthority(label.Label.Sid, 0))
+    }
+}

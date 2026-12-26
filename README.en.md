@@ -1,0 +1,32 @@
+# RQuickLook
+
+**Press Space in Windows Explorer to preview the selected file instantly.** [Français](README.md)
+
+![An image and a source file shown by RQuickLook](docs/images/apercu.png)
+
+- **Fast**: a 64 KiB text file appears in 54 ms (95th percentile, on the development machine).
+- **Light**: about 2 MiB of memory when idle. No embedded browser, no account, no network access.
+- **Careful**: images and PDFs are decoded in an isolated process that cannot write to your files.
+- **Keyboard friendly**: Explorer keeps the focus. Space stays a space while renaming or searching.
+
+Previews text and code, images, PDF pages, ZIP contents, folders, and Windows thumbnails for videos and Office documents.
+
+## Install
+
+Get the file for your computer from the [latest release](https://github.com/WinstoneDev/RQuickLook/releases/latest): `setup-x64` for most PCs, `setup-arm64` for ARM PCs, `setup-x86` for 32-bit Windows 10. Portable ZIP files are available too. No administrator rights needed.
+
+The program is not code-signed, so Windows SmartScreen may show a warning. Each release includes checksums and a build attestation.
+
+Built and tried on Windows 11. The installer accepts Windows 10 (1809 or later), which has not been tested. The installer is available in English; the application itself is in French only for now.
+
+## Keys
+
+| Key | Action |
+| --- | --- |
+| Space | Open or close the preview |
+| Arrows | Select another file in Explorer, the preview follows |
+| Esc | Close and return the focus |
+
+Click the preview for more: `+` `-` `0` zoom, `R` rotate, `W` wrap lines, `T` theme.
+
+Documentation is in French. Issues are welcome in English. [MIT license](LICENSE).
