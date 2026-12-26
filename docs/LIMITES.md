@@ -2,7 +2,7 @@
 
 ## Fonctions
 
-- La recherche ignore la casse mais pas les accents, et porte sur l’extrait affiché. Coller dans la barre n’est pas possible : le presse-papiers n’est jamais lu.
+- La recherche ignore la casse et les accents (« œ » ne vaut pas « oe ») et porte sur l’extrait affiché. Coller dans la barre n’est pas possible : le presse-papiers n’est jamais lu.
 - La sélection se fait à la souris ou avec Ctrl+A, pas avec Maj + flèches.
 - Le texte d’un PDF ne peut pas être sélectionné.
 - Une rangée est dessinée et sélectionnable jusqu’à 4096 octets. Ctrl+A copie bien toute la ligne.

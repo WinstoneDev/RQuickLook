@@ -18,6 +18,24 @@ fn case_is_ignored_and_offsets_are_exact() {
 }
 
 #[test]
+fn accents_are_ignored_both_ways() {
+    let text = "Été, ete, ÊTRE, Noël, garçon, Œuvre";
+    assert_eq!(found(text, "ete"), ["Été", "ete"]);
+    assert_eq!(found(text, "été"), ["Été", "ete"]);
+    assert_eq!(found(text, "etre"), ["ÊTRE"]);
+    assert_eq!(found(text, "GARCON"), ["garçon"]);
+    // Accents décomposés, fréquents dans les fichiers venus de macOS.
+    let decomposed = "l'e\u{301}te\u{301} fini";
+    assert_eq!(found(decomposed, "ete"), ["e\u{301}te\u{301}"]);
+    assert_eq!(found(decomposed, "été"), ["e\u{301}te\u{301}"]);
+    assert_eq!(found("été", "e\u{301}te\u{301}"), ["été"]);
+    // Un accent seul ne correspond pas à tout le texte.
+    assert!(found(text, "\u{301}").is_empty());
+    // Les autres alphabets gardent leurs lettres distinctes.
+    assert!(found("май", "маи").is_empty());
+}
+
+#[test]
 fn repeated_patterns_are_found_without_overlap() {
     assert_eq!(found("aaaaa", "aa").len(), 2);
     assert_eq!(found("aabaabaaab", "aaab").len(), 1);

@@ -1,4 +1,4 @@
-//! Recherche dans le texte affiché, sans tenir compte de la casse.
+//! Recherche dans le texte affiché, sans tenir compte de la casse ni des accents.
 use crate::lang::tr;
 use std::ops::Range;
 
@@ -64,12 +64,38 @@ impl Search {
 
 /// Un caractère pour un caractère : les positions du texte d'origine restent valables.
 fn fold(c: char) -> char {
-    c.to_lowercase().next().unwrap_or(c)
+    match c.to_lowercase().next().unwrap_or(c) {
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => 'a',
+        'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => 'c',
+        'ď' | 'đ' => 'd',
+        'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => 'e',
+        'ĝ' | 'ğ' | 'ġ' | 'ģ' => 'g',
+        'ĥ' => 'h',
+        'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' => 'i',
+        'ĵ' => 'j',
+        'ķ' => 'k',
+        'ĺ' | 'ļ' | 'ľ' | 'ł' => 'l',
+        'ñ' | 'ń' | 'ņ' | 'ň' => 'n',
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ō' | 'ŏ' | 'ő' | 'ø' => 'o',
+        'ŕ' | 'ŗ' | 'ř' => 'r',
+        'ś' | 'ŝ' | 'ş' | 'š' => 's',
+        'ţ' | 'ť' => 't',
+        'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => 'u',
+        'ŵ' => 'w',
+        'ý' | 'ÿ' | 'ŷ' => 'y',
+        'ź' | 'ż' | 'ž' => 'z',
+        other => other,
+    }
+}
+
+/// Accent séparé de sa lettre, ignoré de part et d'autre.
+fn is_mark(c: char) -> bool {
+    matches!(c, '\u{300}'..='\u{36F}')
 }
 
 /// Knuth-Morris-Pratt : linéaire même pour un texte fait pour ralentir la recherche.
 fn find(text: &str, query: &str) -> Vec<Range<usize>> {
-    let pattern: Vec<char> = query.chars().map(fold).collect();
+    let pattern: Vec<char> = query.chars().filter(|c| !is_mark(*c)).map(fold).collect();
     let mut hits = Vec::new();
     if pattern.is_empty() {
         return hits;
@@ -87,7 +113,7 @@ fn find(text: &str, query: &str) -> Vec<Range<usize>> {
         back[i] = k;
     }
     let mut matched = 0;
-    for (at, c) in text.char_indices() {
+    for (at, c) in text.char_indices().filter(|(_, c)| !is_mark(*c)) {
         let folded = fold(c);
         while matched > 0 && folded != pattern[matched] {
             matched = back[matched - 1];
@@ -100,8 +126,12 @@ fn find(text: &str, query: &str) -> Vec<Range<usize>> {
             let start = text[..end]
                 .char_indices()
                 .rev()
+                .filter(|(_, c)| !is_mark(*c))
                 .nth(matched - 1)
                 .map_or(0, |(i, _)| i);
+            // Les accents qui suivent font partie de la dernière lettre.
+            let rest = &text[end..];
+            let end = text.len() - rest.trim_start_matches(is_mark).len();
             hits.push(start..end);
             if hits.len() == MAX_HITS {
                 break;
