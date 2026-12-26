@@ -1,0 +1,10 @@
+[package]
+name = "rquicklook"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Aperçu instantané"
+
+[profile.release]
+lto = "thin"
+strip = true
