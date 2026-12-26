@@ -9,7 +9,7 @@
 - GIF : première image seulement. Les profils de couleur ICC sont ignorés.
 - Au-delà de 1 Mio, seul le début d’un texte s’affiche.
 - La boîte « Ouvrir un fichier » des applications n’est pas prise en charge.
-- L’interface existe en français uniquement.
+- L’interface existe en français et en anglais. L’outil de diagnostic et `--self-test` restent en français.
 - Désinstaller une copie posée avec `--install` laisse un fichier `.old` dans `%TEMP%` : un programme actif ne peut pas s’effacer. L’installateur n’a pas cette limite.
 
 Les limites de sécurité sont dans [SECURITY.md](../SECURITY.md).

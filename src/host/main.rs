@@ -27,6 +27,9 @@ mod window;
 mod worker;
 
 #[cfg(windows)]
+use rquicklook::lang::tr;
+
+#[cfg(windows)]
 const HELP: &str = "\
 rquicklook-host                    rester en attente de la touche d’aperçu
 rquicklook-host --preview FICHIER  afficher un fichier puis quitter
@@ -36,6 +39,17 @@ rquicklook-host --autostart on|off
 rquicklook-host --quit             fermer l’instance active
 rquicklook-host --self-test        vérifier l’isolation du décodage
 Option : --trace FICHIER           noter les latences en millisecondes";
+
+#[cfg(windows)]
+const HELP_EN: &str = "\
+rquicklook-host                    wait for the preview key
+rquicklook-host --preview FILE     show one file, then quit
+rquicklook-host --install          install for the current user
+rquicklook-host --uninstall [--purge]
+rquicklook-host --autostart on|off
+rquicklook-host --quit             close the running instance
+rquicklook-host --self-test        check that decoding is isolated
+Option: --trace FILE               record latencies in milliseconds";
 
 #[cfg(windows)]
 fn main() {
@@ -55,6 +69,9 @@ fn main() {
         ["--worker", ref rest @ ..] => std::process::exit(worker::main(rest)),
         _ => {}
     }
+    let (config, _) = rquicklook::config::Config::load(&install::config_path());
+    rquicklook::lang::set(install::language(&config));
+    let help = tr(HELP, HELP_EN);
     let mut trace = None;
     if let Some(at) = args.iter().position(|a| *a == "--trace") {
         trace = args.get(at + 1).map(std::path::PathBuf::from);
@@ -64,7 +81,11 @@ fn main() {
     let ui = |mode| window::run(mode, trace.clone()).map_err(|e| e.to_string());
     let result = match args[..] {
         [] => match already_running() {
-            true => Err("RQuickLook est déjà actif dans la zone de notification.".into()),
+            true => Err(tr(
+                "RQuickLook est déjà actif dans la zone de notification.",
+                "RQuickLook is already running in the notification area.",
+            )
+            .into()),
             false => ui(window::Mode::Resident),
         },
         ["--preview", path] => std::path::absolute(path)
@@ -80,10 +101,13 @@ fn main() {
         ["--autostart", "off"] => io(install::set_autostart(false)),
         ["--self-test"] => std::process::exit(selftest::main()),
         ["--help"] => {
-            message(HELP, false);
+            message(help, false);
             Ok(())
         }
-        _ => Err(format!("Arguments non reconnus.\n\n{HELP}")),
+        _ => Err(format!(
+            "{}\n\n{help}",
+            tr("Arguments non reconnus.", "Unknown arguments.")
+        )),
     };
     if let Err(text) = result {
         message(&text, true);

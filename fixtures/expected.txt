@@ -51,7 +51,7 @@ Développé et essayé sur Windows 11. Windows 10 (1809 ou plus) est accepté pa
 
 Après un clic dans l’aperçu ou Alt+Tab : flèches et Page pour défiler ou changer de page, `+` `-` `0` pour le zoom, `R` pivoter, `W` retour à la ligne, `T` thème, Tab pour parcourir les boutons. Dans un texte, sélectionner à la souris ou avec Ctrl+A, puis copier avec Ctrl+C. Ctrl+F cherche dans le texte, F3 passe au résultat suivant.
 
-L’icône de la zone de notification permet de mettre en pause, de suivre le thème de Windows, d’activer le démarrage automatique et d’ouvrir la configuration : raccourci, dossiers exclus, taille du cache.
+L’icône de la zone de notification permet de mettre en pause, de suivre le thème de Windows, d’activer le démarrage automatique et d’ouvrir la configuration : raccourci, langue, dossiers exclus, taille du cache.
 
 ## Formats
 
@@ -67,7 +67,7 @@ L’icône de la zone de notification permet de mettre en pause, de suivre le th
 
 Le type vient du contenu, jamais de l’extension. Un fichier présent en ligne uniquement n’est téléchargé qu’après accord.
 
-Pas encore possible : chercher ou copier le texte d’un PDF, lire une vidéo, changer la langue de l’interface (français uniquement). Voir [docs/LIMITES.md](docs/LIMITES.md).
+Pas encore possible : chercher ou copier le texte d’un PDF, lire une vidéo. Voir [docs/LIMITES.md](docs/LIMITES.md).
 
 ## Compiler
 

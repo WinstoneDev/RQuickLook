@@ -6,6 +6,7 @@ pub mod cache;
 pub mod config;
 pub mod highlight;
 pub mod keys;
+pub mod lang;
 pub mod layout;
 pub mod marking;
 pub mod preview;

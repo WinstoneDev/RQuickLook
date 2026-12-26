@@ -27,6 +27,10 @@ L’intégrité basse seule laissait un décodeur compromis lire les fichiers de
 
 Aucun fond assez visible ne gardait un contraste de 4,5 avec toutes les couleurs syntaxiques. Le texte sélectionné prend donc une seule couleur, ce qui convient aussi au contraste élevé.
 
+## Deux langues sans dépendance
+
+`tr(français, anglais)` là où le texte sert : pas de fichier de traduction à charger, et l’oubli d’une langue ne compile pas. La langue est la seule donnée globale du noyau ; elle ne change aucun résultat, seulement les textes. Au-delà de deux ou trois langues, passer à des catalogues.
+
 ## Crochet clavier
 
 Seul moyen d’intercepter Espace sans injecter de code dans l’Explorateur. La touche n’est retenue que si une liste de fichiers a le focus ; tout doute la laisse native. Une lettre tapée dans la seconde précédente la laisse aussi native, pour la recherche par nom.

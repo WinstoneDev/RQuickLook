@@ -17,7 +17,7 @@ Get the file for your computer from the [latest release](https://github.com/Wins
 
 The program is not code-signed, so Windows SmartScreen may show a warning. Each release includes checksums and a build attestation.
 
-Built and tried on Windows 11. The installer accepts Windows 10 (1809 or later), which has not been tested. The installer is available in English; the application itself is in French only for now.
+Built and tried on Windows 11. The installer accepts Windows 10 (1809 or later), which has not been tested. The application and its installer are in English and French, following the Windows display language.
 
 ## Keys
 

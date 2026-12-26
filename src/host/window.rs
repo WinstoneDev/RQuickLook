@@ -7,8 +7,9 @@ use crate::explorer::{self, ExplorerSource};
 use crate::paint::{area, wide, Align, Area, Canvas, Painter, Palette, Style};
 use crate::sandbox::Sandbox;
 use crate::{accessibility, clipboard, install, keyboard, tray};
-use rquicklook::config::{Config, Theme};
+use rquicklook::config::{Config, Language, Theme};
 use rquicklook::keys::{KeyAction, Shortcut};
+use rquicklook::lang::{self, plural, tr, Lang};
 use rquicklook::layout::{human_size, window_rect};
 use rquicklook::marking::Unit;
 use rquicklook::preview::{Kind, Payload, Preview, PreviewError, Request};
@@ -285,6 +286,7 @@ impl App {
     fn new(window: HWND, mode: &Mode, trace: Option<PathBuf>) -> Result<Self> {
         let config_path = install::config_path();
         let (config, _) = Config::load(&config_path);
+        lang::set(install::language(&config));
         let (outbox, inbox) = channel();
         let engine = Engine::new(
             Arc::new(Sandbox),
@@ -455,7 +457,11 @@ impl App {
         if RUNNING.fetch_add(1, Ordering::Relaxed) >= MAX_LOADS {
             RUNNING.fetch_sub(1, Ordering::Relaxed);
             let result = Err(PreviewError::Other(
-                "Trop de lectures en attente. Un disque ou un réseau ne répond plus.".into(),
+                tr(
+                    "Trop de lectures en attente. Un disque ou un réseau ne répond plus.",
+                    "Too many pending reads. A disk or network is not responding.",
+                )
+                .into(),
             ));
             let _ = events.send(Input::Event(Event::Loaded { generation, result }));
             wake();
@@ -494,7 +500,7 @@ impl App {
                 self.current = None;
                 self.header = Header {
                     title: name,
-                    subtitle: "Chargement…".into(),
+                    subtitle: tr("Chargement…", "Loading…").into(),
                     glyph: "\u{E8A5}",
                 };
             }
@@ -514,7 +520,7 @@ impl App {
                     self.content = Content::Failed(error.to_string());
                     self.header = Header {
                         title: name,
-                        subtitle: "Aperçu impossible".into(),
+                        subtitle: tr("Aperçu impossible", "Preview unavailable").into(),
                         glyph: "\u{E7BA}",
                     };
                 }
@@ -800,7 +806,7 @@ impl App {
                 if let Content::Text(t) = &mut self.content {
                     if t.search.is_none() {
                         t.open_search();
-                        accessibility::notify(self.window, "Rechercher");
+                        accessibility::notify(self.window, tr("Rechercher", "Search"));
                     }
                     t.replace_query = true;
                 }
@@ -908,9 +914,9 @@ impl App {
         accessibility::notify(
             self.window,
             if done {
-                "Texte copié"
+                tr("Texte copié", "Text copied")
             } else {
-                "Copie impossible"
+                tr("Copie impossible", "Copy failed")
             },
         );
         // SAFETY : minuteur de notre fenêtre.
@@ -938,6 +944,16 @@ impl App {
         unsafe { SetTimer(Some(self.window), TIMER_REFINE, 180, None) };
     }
 
+    /// Les fiches déjà préparées gardent leur langue : fermer l'aperçu et vider le cache.
+    fn apply_language(&mut self) {
+        let wanted = install::language(&self.config);
+        if wanted != lang::get() {
+            lang::set(wanted);
+            self.handle(Event::Close);
+            self.engine.clear_cache();
+        }
+    }
+
     pub fn tray_command(&mut self, command: tray::Command) {
         match command {
             tray::Command::Pause => keyboard::set_enabled(!keyboard::is_enabled()),
@@ -945,6 +961,15 @@ impl App {
                 self.config.theme = Theme::Auto;
                 self.save_config();
                 self.apply_theme();
+            }
+            tray::Command::Language => {
+                self.config.language = match lang::get() {
+                    Lang::French => Language::English,
+                    Lang::English => Language::French,
+                };
+                // Avant d'écrire : les commentaires du fichier suivent la langue.
+                self.apply_language();
+                self.save_config();
             }
             tray::Command::EditConfig => {
                 if !self.config_path.exists() {
@@ -959,9 +984,10 @@ impl App {
                 keyboard::set_shortcut(config.shortcut);
                 self.engine.set_excluded(config.excluded.clone());
                 self.config = config;
+                self.apply_language();
                 self.apply_theme();
                 let text = if warnings.is_empty() {
-                    "Configuration rechargée.".to_string()
+                    tr("Configuration rechargée.", "Configuration reloaded.").to_string()
                 } else {
                     warnings.join("\n")
                 };
@@ -970,7 +996,13 @@ impl App {
             tray::Command::Autostart => {
                 let wanted = !install::autostart();
                 if let Err(e) = install::set_autostart(wanted) {
-                    tray::notify(self.window, &format!("Démarrage non modifié : {e}"));
+                    tray::notify(
+                        self.window,
+                        &format!(
+                            "{}{e}",
+                            tr("Démarrage non modifié : ", "Startup not changed: ")
+                        ),
+                    );
                 }
             }
             // SAFETY : termine la boucle de messages de ce thread.
@@ -1380,32 +1412,73 @@ impl App {
             x -= size + 2.0 * s;
             x
         };
-        add(Action::Close, "\u{E8BB}", "Fermer (Échap)", true);
-        add(Action::Theme, "\u{E793}", "Changer de thème (T)", true);
+        add(
+            Action::Close,
+            "\u{E8BB}",
+            tr("Fermer (Échap)", "Close (Esc)"),
+            true,
+        );
+        add(
+            Action::Theme,
+            "\u{E793}",
+            tr("Changer de thème (T)", "Change theme (T)"),
+            true,
+        );
         let mut pages = None;
         match &self.content {
             Content::Text(_) => {
-                add(Action::Wrap, "\u{E751}", "Retour à la ligne (W)", true);
+                add(
+                    Action::Wrap,
+                    "\u{E751}",
+                    tr("Retour à la ligne (W)", "Wrap lines (W)"),
+                    true,
+                );
                 let (glyph, label) = match self.copied {
-                    None => ("\u{E8C8}", "Copier (Ctrl+C)"),
-                    Some(true) => ("\u{E73E}", "Copié"),
-                    Some(false) => ("\u{E7BA}", "Copie impossible : presse-papiers occupé"),
+                    None => ("\u{E8C8}", tr("Copier (Ctrl+C)", "Copy (Ctrl+C)")),
+                    Some(true) => ("\u{E73E}", tr("Copié", "Copied")),
+                    Some(false) => (
+                        "\u{E7BA}",
+                        tr(
+                            "Copie impossible : presse-papiers occupé",
+                            "Copy failed: clipboard is busy",
+                        ),
+                    ),
                 };
                 add(Action::Copy, glyph, label, true);
-                add(Action::Find, "\u{E721}", "Rechercher (Ctrl+F)", true);
+                add(
+                    Action::Find,
+                    "\u{E721}",
+                    tr("Rechercher (Ctrl+F)", "Search (Ctrl+F)"),
+                    true,
+                );
             }
             Content::Bitmap(b) => {
-                add(Action::Rotate, "\u{E7AD}", "Pivoter (R)", true);
+                add(
+                    Action::Rotate,
+                    "\u{E7AD}",
+                    tr("Pivoter (R)", "Rotate (R)"),
+                    true,
+                );
                 let max = rquicklook::layout::Viewport::MAX_ZOOM;
                 let zoom = b.viewport.zoom;
-                add(Action::ZoomIn, "\u{E8A3}", "Agrandir (+)", zoom < max);
-                let left = add(Action::ZoomOut, "\u{E71F}", "Réduire (-)", zoom > 1.0);
+                add(
+                    Action::ZoomIn,
+                    "\u{E8A3}",
+                    tr("Agrandir (+)", "Zoom in (+)"),
+                    zoom < max,
+                );
+                let left = add(
+                    Action::ZoomOut,
+                    "\u{E71F}",
+                    tr("Réduire (-)", "Zoom out (-)"),
+                    zoom > 1.0,
+                );
                 let (page, count) = (b.bitmap.page, b.bitmap.pages);
                 if count > 1 {
                     add(
                         Action::NextPage,
                         "\u{E76C}",
-                        "Page suivante (→)",
+                        tr("Page suivante (→)", "Next page (→)"),
                         page + 1 < count,
                     );
                     let text = format!("{} / {count}", page + 1);
@@ -1424,7 +1497,7 @@ impl App {
                 action: Action::PreviousPage,
                 rect: area(label.left - size, top, label.left, top + size),
                 glyph: "\u{E76B}",
-                label: "Page précédente (←)",
+                label: tr("Page précédente (←)", "Previous page (←)"),
                 enabled: matches!(&self.content, Content::Bitmap(b) if b.bitmap.page > 0),
             });
         }
@@ -1444,7 +1517,7 @@ impl App {
                         view.bottom - 18.0 * s,
                     ),
                     glyph: "",
-                    label: "Télécharger et afficher",
+                    label: tr("Télécharger et afficher", "Download and show"),
                     enabled: true,
                 },
             );
@@ -1458,15 +1531,21 @@ impl App {
                     3.0,
                     Action::FindPrevious,
                     "\u{E70E}",
-                    "Précédent (Maj+F3)",
+                    tr("Précédent (Maj+F3)", "Previous (Shift+F3)"),
                     any,
                 ),
-                (2.0, Action::FindNext, "\u{E70D}", "Suivant (F3)", any),
+                (
+                    2.0,
+                    Action::FindNext,
+                    "\u{E70D}",
+                    tr("Suivant (F3)", "Next (F3)"),
+                    any,
+                ),
                 (
                     1.0,
                     Action::FindClose,
                     "\u{E8BB}",
-                    "Fermer la recherche (Échap)",
+                    tr("Fermer la recherche (Échap)", "Close search (Esc)"),
                     true,
                 ),
             ] {
@@ -1510,7 +1589,7 @@ impl App {
             ..
         } = self;
         let zoom = match content {
-            Content::Bitmap(b) => format!("{} % · ", b.percent(view)),
+            Content::Bitmap(b) => format!("{}{} · ", b.percent(view), tr(" %", "%")),
             _ => String::new(),
         };
         let result = painter.frame(palette, scale, |c| {
@@ -1520,7 +1599,10 @@ impl App {
                 let (w, h) = c.size();
                 let bar = area(0.0, h - NOTICE * scale, w, h);
                 c.fill(bar, palette.header);
-                let text = "Extrait : la suite du contenu n’est pas affichée.";
+                let text = tr(
+                    "Extrait : la suite du contenu n’est pas affichée.",
+                    "Excerpt: the rest of the content is not shown.",
+                );
                 c.text(text, bar, Style::Small, Align::Center, palette.muted);
             }
             if let Some((bar, (query, label, missing))) = &find {
@@ -1673,7 +1755,13 @@ fn draw_find(c: &Canvas, bar: Area, query: (&str, bool), label: &str, missing: b
     let caret = left + c.measure(shown, Style::Body) + s;
     if query.is_empty() {
         let hint = line(left + 6.0 * s, right);
-        c.text("Rechercher", hint, Style::Body, Align::Left, p.muted);
+        c.text(
+            tr("Rechercher", "Search"),
+            hint,
+            Style::Body,
+            Align::Left,
+            p.muted,
+        );
     } else {
         let field = line(left, right + 4.0 * s);
         let mut color = p.text;
@@ -1702,11 +1790,16 @@ fn describe(preview: &Preview) -> Header {
         }
         Payload::Bitmap(b) => match preview.kind {
             Kind::Pdf => parts.push(format!("PDF · {} page{}", b.pages, plural(b.pages.into()))),
-            Kind::Thumbnail => parts.push("Vignette".into()),
+            Kind::Thumbnail => parts.push(tr("Vignette", "Thumbnail").into()),
             _ => parts.push(format!("{} × {}", b.source.0, b.source.1)),
         },
         Payload::Listing(l) => {
-            parts.push(format!("{} élément{}", l.total, plural(l.total)));
+            parts.push(format!(
+                "{} {}{}",
+                l.total,
+                tr("élément", "item"),
+                plural(l.total)
+            ));
         }
         Payload::Info(_) => {}
     }
@@ -1723,21 +1816,13 @@ fn describe(preview: &Preview) -> Header {
     }
 }
 
-fn plural(count: u64) -> &'static str {
-    if count > 1 {
-        "s"
-    } else {
-        ""
-    }
-}
-
 fn details(preview: &Preview) -> Vec<(String, String)> {
     let mut rows = Vec::new();
     if let Some(size) = preview.details.size {
-        rows.push(("Taille".into(), human_size(size)));
+        rows.push((tr("Taille", "Size").into(), human_size(size)));
     }
     if let Some(date) = preview.details.modified.and_then(install::local_date) {
-        rows.push(("Modifié".into(), date));
+        rows.push((tr("Modifié", "Modified").into(), date));
     }
     rows
 }

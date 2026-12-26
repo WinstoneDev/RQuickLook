@@ -2,6 +2,12 @@
 
 Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/). Versions selon [SemVer](https://semver.org/lang/fr/).
 
+## [0.5.0] - 2026-12-26
+
+### Ajouté
+
+- Interface en anglais. La langue suit celle de Windows : français, sinon anglais. Elle se change depuis le menu de la zone de notification ou avec `language = auto, fr, en` dans la configuration.
+
 ## [0.4.0] - 2026-12-26
 
 ### Ajouté
@@ -43,6 +49,7 @@ Première version publique.
 
 - La démonstration web ne retient plus Espace sur les boutons et les champs.
 
+[0.5.0]: https://github.com/WinstoneDev/RQuickLook/releases/tag/v0.5.0
 [0.4.0]: https://github.com/WinstoneDev/RQuickLook/releases/tag/v0.4.0
 [0.3.0]: https://github.com/WinstoneDev/RQuickLook/releases/tag/v0.3.0
 [0.2.1]: https://github.com/WinstoneDev/RQuickLook/releases/tag/v0.2.1

@@ -1,4 +1,5 @@
 //! Recherche dans le texte affiché, sans tenir compte de la casse.
+use crate::lang::tr;
 use std::ops::Range;
 
 /// Au-delà, compter n'aide plus à trouver.
@@ -52,7 +53,7 @@ impl Search {
     pub fn label(&self) -> String {
         match (self.query.is_empty(), self.hits.len()) {
             (true, _) => String::new(),
-            (_, 0) => "Aucun".into(),
+            (_, 0) => tr("Aucun", "None").into(),
             (_, n) => {
                 let more = if n == MAX_HITS { "+" } else { "" };
                 format!("{} / {n}{more}", self.current + 1)

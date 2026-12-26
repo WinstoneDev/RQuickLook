@@ -1,5 +1,6 @@
 //! Contrat d'aperçu : ce que l'interface reçoit. Aucun chemin n'y figure.
 use crate::highlight::Language;
+use crate::lang::tr;
 use crate::selection::Generation;
 use std::fmt;
 use std::path::PathBuf;
@@ -158,22 +159,53 @@ pub enum PreviewError {
     Other(String),
 }
 
+/// Causes connues, traduites à l'affichage : le processus isolé ignore la langue choisie.
+fn reason(french: &str) -> &str {
+    let english = match french {
+        "protégé par un mot de passe" => "password protected",
+        "codec Windows absent" => "Windows codec missing",
+        "aucune page" => "no pages",
+        "erreur interne" => "internal error",
+        "fin d’archive absente" => "missing end of archive",
+        "en-tête ZIP64 invalide" => "invalid ZIP64 header",
+        "sommaire hors du fichier" => "contents outside the file",
+        "sommaire illisible" => "unreadable contents",
+        other => other,
+    };
+    tr(french, english)
+}
+
 impl fmt::Display for PreviewError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NotFound => f.write_str("Ce fichier n’existe plus."),
-            Self::AccessDenied => f.write_str("Accès refusé à ce fichier."),
-            Self::Excluded => {
-                f.write_str("Ce dossier est exclu des aperçus dans la configuration.")
+            Self::NotFound => f.write_str(tr(
+                "Ce fichier n’existe plus.",
+                "This file no longer exists.",
+            )),
+            Self::AccessDenied => f.write_str(tr(
+                "Accès refusé à ce fichier.",
+                "Access to this file is denied.",
+            )),
+            Self::Excluded => f.write_str(tr(
+                "Ce dossier est exclu des aperçus dans la configuration.",
+                "This folder is excluded from previews in the configuration.",
+            )),
+            Self::Corrupt(e) if e.is_empty() => f.write_str(tr(
+                "Ce fichier est endommagé ou son format n’est pas pris en charge.",
+                "This file is damaged or its format is not supported.",
+            )),
+            Self::Corrupt(e) => {
+                let text = tr(
+                    "Ce fichier est endommagé ou illisible",
+                    "This file is damaged or unreadable",
+                );
+                write!(f, "{text} ({}).", reason(e))
             }
-            Self::Corrupt(e) if e.is_empty() => {
-                f.write_str("Ce fichier est endommagé ou son format n’est pas pris en charge.")
-            }
-            Self::Corrupt(e) => write!(f, "Ce fichier est endommagé ou illisible ({e})."),
-            Self::LimitReached => f.write_str(
+            Self::LimitReached => f.write_str(tr(
                 "L’aperçu a été interrompu : ce fichier demande trop de temps ou de mémoire.",
-            ),
-            Self::Cancelled => f.write_str("Aperçu annulé."),
+                "The preview was stopped: this file needs too much time or memory.",
+            )),
+            Self::Cancelled => f.write_str(tr("Aperçu annulé.", "Preview cancelled.")),
             Self::Other(e) => f.write_str(e),
         }
     }
@@ -184,7 +216,10 @@ impl From<std::io::Error> for PreviewError {
         match e.kind() {
             std::io::ErrorKind::NotFound => Self::NotFound,
             std::io::ErrorKind::PermissionDenied => Self::AccessDenied,
-            _ => Self::Other(format!("Lecture impossible : {e}")),
+            _ => Self::Other(format!(
+                "{}{e}",
+                tr("Lecture impossible : ", "Cannot read: ")
+            )),
         }
     }
 }

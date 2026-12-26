@@ -1,5 +1,6 @@
 //! Lance le processus de décodage avec le strict nécessaire et surveille sa réponse.
 use crate::worker::Job;
+use rquicklook::lang::tr;
 use rquicklook::preview::{Bitmap, PreviewError, Request};
 use rquicklook::provider::{Budget, CancelToken, DecodeMode, Decoder, Source};
 use rquicklook::wire;
@@ -55,7 +56,15 @@ impl Decoder for Sandbox {
             // Conteneur refusé par la machine (partage réseau, stratégie) : garder au moins
             // l'intégrité basse. Le contenu du fichier ne peut pas provoquer ce repli.
             .or_else(|_| Child::start(&args, &source.file, Walls::LowIntegrity))
-            .map_err(|e| PreviewError::Other(format!("Décodage isolé indisponible : {e}")))?
+            .map_err(|e| {
+                PreviewError::Other(format!(
+                    "{}{e}",
+                    tr(
+                        "Décodage isolé indisponible : ",
+                        "Isolated decoding unavailable: "
+                    )
+                ))
+            })?
             .wait(budget, cancel)
     }
 }

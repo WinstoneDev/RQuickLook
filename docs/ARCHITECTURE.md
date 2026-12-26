@@ -28,6 +28,7 @@ Chaque demande porte une génération. Le réducteur ignore toute réponse qui n
 | provider | Port `PreviewProvider`, budget, annulation, port `Decoder` |
 | sniff, text, archive, highlight | Lecture des contenus |
 | layout, marking, search | Découpage du texte, géométrie, zoom, sélection, recherche |
+| lang | Langue courante ; chaque texte porte ses deux versions |
 | cache, config, wire | LRU, configuration versionnée, échange avec le processus isolé |
 
 ## Hôte Windows (`src/host`)

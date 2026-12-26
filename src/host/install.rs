@@ -7,6 +7,8 @@
 //! dossier et une clé jetables, pour que les tests ne touchent pas à la vraie session.
 use crate::paint::wide;
 use crate::window;
+use rquicklook::config::Config;
+use rquicklook::lang::{tr, Lang};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 use std::{fs, io};
@@ -15,7 +17,7 @@ use windows::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, FILETIME, LPARAM, SYSTEMTIME, WIN32_ERROR, WPARAM,
 };
 use windows::Win32::Globalization::{
-    GetDateFormatEx, GetTimeFormatEx, DATE_SHORTDATE, TIME_NOSECONDS,
+    GetDateFormatEx, GetTimeFormatEx, GetUserDefaultUILanguage, DATE_SHORTDATE, TIME_NOSECONDS,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
@@ -76,6 +78,14 @@ impl Places {
 /// Vrai quand fichiers et registre sont détournés pour un essai.
 pub fn is_test() -> bool {
     Places::current().test
+}
+
+/// Langue choisie, ou celle de Windows.
+pub fn language(config: &Config) -> Lang {
+    const FRENCH: u16 = 0x0C;
+    // SAFETY : lecture d'un réglage. Les dix bits bas désignent la langue, sans le pays.
+    let system = unsafe { GetUserDefaultUILanguage() } & 0x3FF;
+    config.language.resolve(system == FRENCH)
 }
 
 pub fn config_path() -> PathBuf {
@@ -218,10 +228,12 @@ fn refuse_setup(places: &Places) -> io::Result<()> {
         .flatten()
         .any(|folder| folder.join("unins000.exe").exists())
     {
-        return Err(io::Error::other(
+        return Err(io::Error::other(tr(
             "RQuickLook a été installé par son programme d’installation. \
-             Utilisez Paramètres > Applications.",
-        ));
+                 Utilisez Paramètres > Applications.",
+            "RQuickLook was installed by its setup program. \
+                 Use Settings > Apps.",
+        )));
     }
     Ok(())
 }
@@ -254,7 +266,10 @@ fn stop_running(places: &Places) -> io::Result<()> {
     while let Ok(window) = unsafe { FindWindowW(window::CLASS, None) } {
         let _ = unsafe { PostMessageW(Some(window), WM_QUIT_REQUEST, WPARAM(0), LPARAM(0)) };
         if Instant::now() > limit {
-            return Err(io::Error::other("RQuickLook ne se ferme pas"));
+            return Err(io::Error::other(tr(
+                "RQuickLook ne se ferme pas",
+                "RQuickLook does not close",
+            )));
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -270,7 +285,10 @@ fn create_shortcut(path: &Path, target: &Path) -> io::Result<()> {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
         link.SetPath(&HSTRING::from(target.as_os_str()))?;
-        link.SetDescription(w!("Aperçu instantané depuis l’Explorateur"))?;
+        link.SetDescription(tr(
+            w!("Aperçu instantané depuis l’Explorateur"),
+            w!("Instant preview from Explorer"),
+        ))?;
         link.cast::<IPersistFile>()?
             .Save(&HSTRING::from(path.as_os_str()), true)?;
     }

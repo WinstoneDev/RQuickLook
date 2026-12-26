@@ -1,6 +1,7 @@
 //! Icône et menu de la zone de notification.
 use crate::paint::wide;
 use crate::{install, keyboard, window};
+use rquicklook::lang::tr;
 use std::sync::OnceLock;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
@@ -15,15 +16,17 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 pub enum Command {
     Pause = 1,
     ThemeAuto,
+    Language,
     EditConfig,
     ReloadConfig,
     Autostart,
     Quit,
 }
 
-const COMMANDS: [Command; 6] = [
+const COMMANDS: [Command; 7] = [
     Command::Pause,
     Command::ThemeAuto,
+    Command::Language,
     Command::EditConfig,
     Command::ReloadConfig,
     Command::Autostart,
@@ -117,12 +120,32 @@ pub fn on_message(window: HWND, lparam: LPARAM) -> Option<Command> {
         let menu = CreatePopupMenu().ok()?;
         for command in COMMANDS {
             let (label, checked) = match command {
-                Command::Pause => ("Aperçu actif dans l’Explorateur", keyboard::is_enabled()),
-                Command::ThemeAuto => ("Suivre le thème de Windows", false),
-                Command::EditConfig => ("Modifier la configuration…", false),
-                Command::ReloadConfig => ("Recharger la configuration", false),
-                Command::Autostart => ("Lancer au démarrage de Windows", install::autostart()),
-                Command::Quit => ("Quitter", false),
+                Command::Pause => (
+                    tr(
+                        "Aperçu actif dans l’Explorateur",
+                        "Preview active in Explorer",
+                    ),
+                    keyboard::is_enabled(),
+                ),
+                Command::ThemeAuto => (
+                    tr("Suivre le thème de Windows", "Follow the Windows theme"),
+                    false,
+                ),
+                // Écrit dans la langue visée, pour qui ne lit pas l'autre.
+                Command::Language => (tr("Display in English", "Afficher en français"), false),
+                Command::EditConfig => (
+                    tr("Modifier la configuration…", "Edit configuration…"),
+                    false,
+                ),
+                Command::ReloadConfig => (
+                    tr("Recharger la configuration", "Reload configuration"),
+                    false,
+                ),
+                Command::Autostart => (
+                    tr("Lancer au démarrage de Windows", "Start with Windows"),
+                    install::autostart(),
+                ),
+                Command::Quit => (tr("Quitter", "Quit"), false),
             };
             if matches!(command, Command::ThemeAuto | Command::Quit) {
                 let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);

@@ -3,6 +3,7 @@
 //! Le découpage est calculé une fois ; l'interface ne dessine ensuite que les
 //! rangées visibles, quel que soit le nombre de lignes.
 use crate::highlight::{Language, Span};
+use crate::lang::{plural, tr};
 use crate::selection::{Monitor, Rect};
 use std::ops::Range;
 
@@ -207,9 +208,9 @@ impl Viewport {
 
 /// Taille lisible, en unités binaires comme l'Explorateur.
 pub fn human_size(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["Kio", "Mio", "Gio", "Tio", "Pio"];
+    const UNITS: [&str; 5] = ["KiB", "MiB", "GiB", "TiB", "PiB"];
     if bytes < 1024 {
-        return format!("{bytes} octet{}", if bytes > 1 { "s" } else { "" });
+        return format!("{bytes} {}{}", tr("octet", "byte"), plural(bytes));
     }
     let mut value = bytes as f64 / 1024.0;
     let mut unit = 0;
@@ -218,5 +219,6 @@ pub fn human_size(bytes: u64) -> String {
         unit += 1;
     }
     let digits = usize::from(value < 99.95);
-    format!("{value:.digits$} {}", UNITS[unit]).replace('.', ",")
+    let text = format!("{value:.digits$} {}", UNITS[unit]);
+    tr(text.replace('.', ",").replace('B', "o"), text)
 }

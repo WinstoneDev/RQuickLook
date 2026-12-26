@@ -1,4 +1,5 @@
 //! Reconnaissance par contenu. L'extension n'est jamais une preuve.
+use crate::lang::tr;
 
 /// Octets lus en tête de fichier pour reconnaître le format.
 pub const HEAD: usize = 64 * 1024;
@@ -16,7 +17,8 @@ pub enum Format {
     Pdf,
     Zip,
     /// Reconnu, sans décodeur dédié : une fiche ou une vignette suffit.
-    Named(&'static str),
+    /// Nom en français, puis en anglais.
+    Named(&'static str, &'static str),
     Unknown,
 }
 
@@ -37,44 +39,53 @@ impl Format {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Png => "Image PNG",
-            Self::Jpeg => "Image JPEG",
-            Self::Gif => "Image GIF",
-            Self::Bmp => "Image BMP",
-            Self::Webp => "Image WebP",
-            Self::Tiff => "Image TIFF",
-            Self::Icon => "Icône",
-            Self::Heif => "Image HEIF",
-            Self::Pdf => "Document PDF",
-            Self::Zip => "Archive ZIP",
-            Self::Named(name) => name,
-            Self::Unknown => "Fichier binaire",
+            Self::Png => tr("Image PNG", "PNG image"),
+            Self::Jpeg => tr("Image JPEG", "JPEG image"),
+            Self::Gif => tr("Image GIF", "GIF image"),
+            Self::Bmp => tr("Image BMP", "BMP image"),
+            Self::Webp => tr("Image WebP", "WebP image"),
+            Self::Tiff => tr("Image TIFF", "TIFF image"),
+            Self::Icon => tr("Icône", "Icon"),
+            Self::Heif => tr("Image HEIF", "HEIF image"),
+            Self::Pdf => tr("Document PDF", "PDF document"),
+            Self::Zip => tr("Archive ZIP", "ZIP archive"),
+            Self::Named(french, english) => tr(french, english),
+            Self::Unknown => tr("Fichier binaire", "Binary file"),
         }
     }
 }
 
 pub fn detect(head: &[u8]) -> Format {
-    const NAMED: &[(&[u8], &str)] = &[
-        (b"\x7FELF", "Programme Linux"),
-        (b"7z\xBC\xAF\x27\x1C", "Archive 7-Zip"),
-        (b"Rar!\x1A\x07", "Archive RAR"),
-        (b"\x1F\x8B", "Archive GZip"),
-        (b"\xFD7zXZ\0", "Archive XZ"),
-        (b"\x28\xB5\x2F\xFD", "Archive Zstandard"),
+    const NAMED: &[(&[u8], &str, &str)] = &[
+        (b"\x7FELF", "Programme Linux", "Linux program"),
+        (b"7z\xBC\xAF\x27\x1C", "Archive 7-Zip", "7-Zip archive"),
+        (b"Rar!\x1A\x07", "Archive RAR", "RAR archive"),
+        (b"\x1F\x8B", "Archive GZip", "GZip archive"),
+        (b"\xFD7zXZ\0", "Archive XZ", "XZ archive"),
+        (
+            b"\x28\xB5\x2F\xFD",
+            "Archive Zstandard",
+            "Zstandard archive",
+        ),
         (
             b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1",
             "Document Office ancien",
+            "Legacy Office document",
         ),
-        (b"ID3", "Audio MP3"),
-        (b"fLaC", "Audio FLAC"),
-        (b"OggS", "Média Ogg"),
-        (b"\x1A\x45\xDF\xA3", "Vidéo Matroska"),
-        (b"SQLite format 3\0", "Base SQLite"),
-        (b"wOFF", "Police web"),
-        (b"wOF2", "Police web"),
-        (b"\0\x01\0\0\0", "Police TrueType"),
-        (b"OTTO", "Police OpenType"),
-        (b"L\0\0\0\x01\x14\x02\0", "Raccourci Windows"),
+        (b"ID3", "Audio MP3", "MP3 audio"),
+        (b"fLaC", "Audio FLAC", "FLAC audio"),
+        (b"OggS", "Média Ogg", "Ogg media"),
+        (b"\x1A\x45\xDF\xA3", "Vidéo Matroska", "Matroska video"),
+        (b"SQLite format 3\0", "Base SQLite", "SQLite database"),
+        (b"wOFF", "Police web", "Web font"),
+        (b"wOF2", "Police web", "Web font"),
+        (b"\0\x01\0\0\0", "Police TrueType", "TrueType font"),
+        (b"OTTO", "Police OpenType", "OpenType font"),
+        (
+            b"L\0\0\0\x01\x14\x02\0",
+            "Raccourci Windows",
+            "Windows shortcut",
+        ),
     ];
     let at = |offset: usize, magic: &[u8]| {
         head.get(offset..offset + magic.len())
@@ -91,8 +102,8 @@ pub fn detect(head: &[u8]) -> Format {
     } else if at(0, b"RIFF") {
         match head.get(8..12) {
             Some(b"WEBP") => Format::Webp,
-            Some(b"WAVE") => Format::Named("Audio WAV"),
-            Some(b"AVI ") => Format::Named("Vidéo AVI"),
+            Some(b"WAVE") => Format::Named("Audio WAV", "WAV audio"),
+            Some(b"AVI ") => Format::Named("Vidéo AVI", "AVI video"),
             _ => Format::Unknown,
         }
     } else if at(0, b"II*\0") || at(0, b"MM\0*") {
@@ -108,17 +119,19 @@ pub fn detect(head: &[u8]) -> Format {
             Some(b"heic" | b"heix" | b"hevc" | b"mif1" | b"msf1" | b"avif" | b"avis") => {
                 Format::Heif
             }
-            Some(b"M4A ") => Format::Named("Audio M4A"),
-            Some(b"qt  ") => Format::Named("Vidéo QuickTime"),
-            _ => Format::Named("Vidéo MP4"),
+            Some(b"M4A ") => Format::Named("Audio M4A", "M4A audio"),
+            Some(b"qt  ") => Format::Named("Vidéo QuickTime", "QuickTime video"),
+            _ => Format::Named("Vidéo MP4", "MP4 video"),
         }
     } else if at(0, b"MZ") && head.contains(&0) {
-        Format::Named("Programme Windows")
+        Format::Named("Programme Windows", "Windows program")
     } else {
         NAMED
             .iter()
-            .find(|(magic, _)| at(0, magic))
-            .map_or(Format::Unknown, |(_, name)| Format::Named(name))
+            .find(|(magic, ..)| at(0, magic))
+            .map_or(Format::Unknown, |(_, french, english)| {
+                Format::Named(french, english)
+            })
     }
 }
 
@@ -127,18 +140,22 @@ fn zip_family(head: &[u8]) -> Format {
     let has = |needle: &[u8]| head.windows(needle.len()).any(|w| w == needle);
     if head.starts_with(b"PK\x03\x04") {
         if has(b"[Content_Types].xml") {
-            for (folder, name) in [
-                (&b"word/"[..], "Document Word"),
-                (b"xl/", "Classeur Excel"),
-                (b"ppt/", "Présentation PowerPoint"),
+            for (folder, french, english) in [
+                (&b"word/"[..], "Document Word", "Word document"),
+                (b"xl/", "Classeur Excel", "Excel workbook"),
+                (
+                    b"ppt/",
+                    "Présentation PowerPoint",
+                    "PowerPoint presentation",
+                ),
             ] {
                 if has(folder) {
-                    return Format::Named(name);
+                    return Format::Named(french, english);
                 }
             }
         }
         if has(b"mimetypeapplication/vnd.oasis.opendocument") {
-            return Format::Named("Document OpenDocument");
+            return Format::Named("Document OpenDocument", "OpenDocument file");
         }
     }
     Format::Zip

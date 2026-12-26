@@ -1,6 +1,7 @@
 //! Fournisseurs d'aperçu : reconnaissance, budget, annulation.
 use crate::cache::{Cache, Key};
 use crate::highlight::Language;
+use crate::lang::tr;
 use crate::preview::{
     Bitmap, Details, Entry, Info, Kind, Listing, Payload, Preview, PreviewError, Request,
     TextPayload,
@@ -78,7 +79,11 @@ impl Source {
         let metadata = file.metadata()?;
         if !metadata.is_file() {
             return Err(PreviewError::Other(
-                "Un fichier ordinaire est requis.".into(),
+                tr(
+                    "Un fichier ordinaire est requis.",
+                    "A regular file is required.",
+                )
+                .into(),
             ));
         }
         let mut head = Vec::new();
@@ -167,7 +172,10 @@ impl PreviewProvider for ImageProvider {
                 rows.push(("Dimensions".into(), format!("{w} × {h} pixels")));
             }
             return Ok(too_large(
-                "Image trop grande pour un aperçu immédiat.",
+                tr(
+                    "Image trop grande pour un aperçu immédiat.",
+                    "This image is too large for an instant preview.",
+                ),
                 rows,
             ));
         }
@@ -193,7 +201,10 @@ impl PreviewProvider for PdfProvider {
     ) -> Result<Rendered, PreviewError> {
         if source.size > budget.document_bytes {
             return Ok(too_large(
-                "Document trop volumineux pour un aperçu immédiat.",
+                tr(
+                    "Document trop volumineux pour un aperçu immédiat.",
+                    "This document is too large for an instant preview.",
+                ),
                 vec![("Format".into(), source.format.label().into())],
             ));
         }
@@ -280,7 +291,7 @@ impl PreviewProvider for FallbackProvider {
         budget: &Budget,
         cancel: &CancelToken,
     ) -> Result<Rendered, PreviewError> {
-        let promising = matches!(source.format, Format::Named(n)
+        let promising = matches!(source.format, Format::Named(n, _)
             if ["Vidéo", "Document", "Classeur", "Présentation", "Audio"].iter().any(|p| n.starts_with(p)));
         if promising {
             match self
@@ -300,7 +311,11 @@ fn binary(source: &Source) -> Rendered {
     Rendered::new(
         Kind::Binary,
         Payload::Info(Info {
-            message: "Aucun aperçu du contenu pour ce format.".into(),
+            message: tr(
+                "Aucun aperçu du contenu pour ce format.",
+                "No content preview for this format.",
+            )
+            .into(),
             rows: vec![("Format".into(), source.format.label().into())],
         }),
     )
@@ -408,7 +423,10 @@ impl Engine {
         if needs_download(attributes(metadata)) && !request.allow_download {
             return Ok(Rendered::new(
                 Kind::Cloud,
-                Payload::info("Ce fichier est en ligne. L’afficher le téléchargera."),
+                Payload::info(tr(
+                    "Ce fichier est en ligne. L’afficher le téléchargera.",
+                    "This file is online only. Showing it will download it.",
+                )),
             ));
         }
         if metadata.is_dir() {
@@ -430,7 +448,11 @@ impl Engine {
             .providers
             .iter()
             .find(|p| p.probe(&source))
-            .ok_or_else(|| PreviewError::Other("Aucun fournisseur disponible.".into()))?;
+            .ok_or_else(|| {
+                PreviewError::Other(
+                    tr("Aucun fournisseur disponible.", "No provider available.").into(),
+                )
+            })?;
         let rendered = provider.render(&mut source, request, &self.budget, cancel)?;
         if let Some(key) = key {
             self.cache().insert(key, rendered.clone());

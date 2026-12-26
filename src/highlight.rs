@@ -2,6 +2,7 @@
 //!
 //! Volontairement approximative. Elle ne prétend pas analyser le langage, mais
 //! reste linéaire et ne retient aucun arbre en mémoire.
+use crate::lang::tr;
 use std::ops::Range;
 use std::path::Path;
 
@@ -104,9 +105,9 @@ const fn split<const N: usize>(text: &'static str) -> [&'static str; N] {
 impl Language {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Plain => "Texte",
+            Self::Plain => tr("Texte", "Text"),
             Self::Markdown => "Markdown",
-            Self::Markup => "Balisage",
+            Self::Markup => tr("Balisage", "Markup"),
             Self::Json => "JSON",
             Self::Config => "Configuration",
             Self::Rust => "Rust",

@@ -4,6 +4,7 @@
 //! conservées à l'écriture. Récupération : un fichier illisible est mis de côté
 //! et la dernière sauvegarde valide prend le relais.
 use crate::keys::Shortcut;
+use crate::lang::{tr, Lang};
 use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
 use std::{fs, io};
@@ -28,9 +29,37 @@ impl Theme {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Language {
+    #[default]
+    Auto,
+    French,
+    English,
+}
+
+impl Language {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::French => "fr",
+            Self::English => "en",
+        }
+    }
+
+    /// `system_is_french` : langue d'affichage de Windows.
+    pub fn resolve(self, system_is_french: bool) -> Lang {
+        match self {
+            Self::French => Lang::French,
+            Self::Auto if system_is_french => Lang::French,
+            _ => Lang::English,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
     pub shortcut: Shortcut,
+    pub language: Language,
     pub theme: Theme,
     pub wrap: bool,
     pub cache_mb: u32,
@@ -43,6 +72,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             shortcut: Shortcut::default(),
+            language: Language::Auto,
             theme: Theme::Auto,
             wrap: true,
             cache_mb: 32,
@@ -63,7 +93,10 @@ impl Config {
                 continue;
             }
             let Some((key, value)) = line.split_once('=').map(|(k, v)| (k.trim(), v.trim())) else {
-                warnings.push(format!("Ligne ignorée : {line}"));
+                warnings.push(format!(
+                    "{}{line}",
+                    tr("Ligne ignorée : ", "Line ignored: ")
+                ));
                 continue;
             };
             let valid = match key {
@@ -75,6 +108,12 @@ impl Config {
                     }
                     Err(_) => false,
                 },
+                "language" => {
+                    let known = [Language::Auto, Language::French, Language::English];
+                    let found = known.into_iter().find(|l| l.name() == value);
+                    config.language = found.unwrap_or_default();
+                    found.is_some()
+                }
                 "theme" => {
                     match [Theme::Auto, Theme::Light, Theme::Dark]
                         .into_iter()
@@ -115,20 +154,29 @@ impl Config {
                 }
             };
             if !valid {
-                warnings.push(format!("Valeur refusée : {line}"));
+                warnings.push(format!(
+                    "{}{line}",
+                    tr("Valeur refusée : ", "Value rejected: ")
+                ));
             }
         }
         (config, warnings)
     }
 
     pub fn serialize(&self) -> String {
-        let mut out = String::from(
+        let mut out = String::from(tr(
             "# RQuickLook. Relire avec « Recharger la configuration » dans la zone de notification.\n\
              # shortcut : space, ctrl+space, f3, ctrl+alt+p…   theme : auto, light, dark\n\
+             # language : auto, fr, en\n\
              # exclude : un dossier absolu par ligne, sous-dossiers compris\n",
-        );
+            "# RQuickLook. Apply changes with \"Reload configuration\" in the notification area.\n\
+             # shortcut: space, ctrl+space, f3, ctrl+alt+p...   theme: auto, light, dark\n\
+             # language: auto, fr, en\n\
+             # exclude: one absolute folder per line, subfolders included\n",
+        ));
         let _ = writeln!(out, "version = {VERSION}");
         let _ = writeln!(out, "shortcut = {}", self.shortcut);
+        let _ = writeln!(out, "language = {}", self.language.name());
         let _ = writeln!(out, "theme = {}", self.theme.name());
         let _ = writeln!(out, "wrap = {}", self.wrap);
         let _ = writeln!(out, "cache_mb = {}", self.cache_mb);
@@ -157,12 +205,22 @@ impl Config {
             Err(e) => {
                 return (
                     Self::default(),
-                    vec![format!("Configuration inaccessible : {e}")],
+                    vec![format!(
+                        "{}{e}",
+                        tr(
+                            "Configuration inaccessible : ",
+                            "Cannot open configuration: "
+                        )
+                    )],
                 )
             }
         }
         let _ = fs::rename(path, sibling(path, "corrupt"));
-        let mut warnings = vec!["Configuration illisible, sauvegarde restaurée".to_string()];
+        let mut warnings = vec![tr(
+            "Configuration illisible, sauvegarde restaurée",
+            "Unreadable configuration, backup restored",
+        )
+        .to_string()];
         match fs::read_to_string(sibling(path, "bak")) {
             Ok(text) if !text.contains('\0') => {
                 let (config, more) = Self::parse(&text);
@@ -171,7 +229,11 @@ impl Config {
             }
             _ => (
                 Self::default(),
-                vec!["Configuration illisible, valeurs par défaut".into()],
+                vec![tr(
+                    "Configuration illisible, valeurs par défaut",
+                    "Unreadable configuration, using defaults",
+                )
+                .into()],
             ),
         }
     }

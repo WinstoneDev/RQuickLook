@@ -1,5 +1,6 @@
 //! Contenu affiché : ce que devient une charge utile une fois prête à dessiner.
 use crate::paint::{area, Align, Area, Canvas, Image, Painter, Style};
+use rquicklook::lang::tr;
 use rquicklook::layout::{columns, human_size, TextLayout, Viewport};
 use rquicklook::marking::{Mark, Unit};
 use rquicklook::preview::{Bitmap, Info, Kind, Listing, Payload, Preview, TextPayload};
@@ -156,7 +157,7 @@ impl Content {
             Self::Empty => Ok(()),
             Self::Loading => {
                 c.text(
-                    "Chargement…",
+                    tr("Chargement…", "Loading…"),
                     view,
                     Style::Body,
                     Align::Center,
@@ -545,7 +546,13 @@ impl ListView {
     fn draw(&mut self, c: &Canvas, view: Area) -> Result<()> {
         let s = c.scale;
         if self.listing.entries.is_empty() {
-            c.text("Vide", view, Style::Body, Align::Center, c.palette.muted);
+            c.text(
+                tr("Vide", "Empty"),
+                view,
+                Style::Body,
+                Align::Center,
+                c.palette.muted,
+            );
             return Ok(());
         }
         let row = LIST_ROW * s;
