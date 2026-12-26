@@ -39,7 +39,11 @@ Invoke-Checked $Setup $options
 Assert $app.HasExited 'instance fermée pendant la mise à jour'
 
 # Comme le fait l'application elle-même : elle doit revenir toute seule.
-Invoke-Checked $Setup ($options + '/UPDATEFROM=0.0.1')
+# « -Wait » attendrait aussi l'application rouverte, donc sans fin.
+$update = Start-Process $Setup ($options + '/UPDATEFROM=0.0.1') -PassThru
+$null = $update.Handle
+Assert $update.WaitForExit(120000) 'mise à jour automatique terminée'
+Assert ($update.ExitCode -eq 0) 'mise à jour automatique réussie'
 Start-Sleep 3
 $app = Get-Process RQuickLook -ErrorAction SilentlyContinue | Where-Object Path -eq $exe
 Assert (@($app).Count -eq 1) 'application rouverte après une mise à jour automatique'
