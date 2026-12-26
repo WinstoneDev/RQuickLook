@@ -2,6 +2,7 @@
 use crate::player::Player;
 use crate::worker::Job;
 use rquicklook::lang::tr;
+use rquicklook::page::{self, Word};
 use rquicklook::preview::{Bitmap, PreviewError, Request};
 use rquicklook::provider::{Budget, CancelToken, DecodeMode, Decoder, Source};
 use rquicklook::selection::Generation;
@@ -42,6 +43,11 @@ impl Sandbox {
         let found = at.map(|i| stage.swap_remove(i).1);
         stage.retain(|(g, _)| *g > generation);
         found
+    }
+
+    fn keep(&self, generation: Generation, player: Player) {
+        let mut stage = self.stage.lock().unwrap_or_else(PoisonError::into_inner);
+        stage.push((generation, player));
     }
 }
 
@@ -90,6 +96,42 @@ impl Decoder for Sandbox {
             .wait(budget, cancel)
     }
 
+    fn animate(
+        &self,
+        source: &Source,
+        request: &Request,
+        budget: &Budget,
+        cancel: &CancelToken,
+    ) -> bool {
+        // Réglage « Effets d'animation » de Windows.
+        if !crate::window::animations_wanted() || (&source.file).seek(SeekFrom::Start(0)).is_err() {
+            return false;
+        }
+        let wake = crate::window::wake_media;
+        let job = Playing::Animation;
+        match Player::open(job, &source.file, budget, cancel, wake) {
+            Ok(player) => {
+                self.keep(request.generation, player);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn words(
+        &self,
+        source: &Source,
+        request: &Request,
+        budget: &Budget,
+        cancel: &CancelToken,
+    ) -> std::result::Result<Vec<Word>, PreviewError> {
+        (&source.file).seek(SeekFrom::Start(0))?;
+        let args = ["words".to_string(), request.page.to_string()];
+        Child::start(&args, &source.file, Walls::Container)
+            .map_err(|e| PreviewError::Other(e.message()))?
+            .wait_for(budget, cancel, page::read)
+    }
+
     fn play(
         &self,
         extension: &str,
@@ -97,15 +139,24 @@ impl Decoder for Sandbox {
         request: &Request,
         budget: &Budget,
         cancel: &CancelToken,
-    ) -> std::result::Result<(u32, u32), PreviewError> {
-        let edge = request.max_edge;
+    ) -> std::result::Result<Option<(u32, u32)>, PreviewError> {
         let wake = crate::window::wake_media;
-        let player = Player::open(extension, &source.file, edge, budget, cancel, wake)?;
+        let job = Playing::Media {
+            extension,
+            edge: request.max_edge,
+        };
+        let player = Player::open(job, &source.file, budget, cancel, wake)?;
         let size = player.state().source;
-        let mut stage = self.stage.lock().unwrap_or_else(PoisonError::into_inner);
-        stage.push((request.generation, player));
-        Ok(size)
+        self.keep(request.generation, player);
+        Ok((size != (0, 0)).then_some(size))
     }
+}
+
+/// Travail confié à un processus qui dure autant que l'aperçu.
+#[derive(Clone, Copy)]
+pub enum Playing<'a> {
+    Media { extension: &'a str, edge: u32 },
+    Animation,
 }
 
 /// Étanchéité du processus, en plus du job et de l'intégrité basse.
@@ -130,15 +181,24 @@ unsafe impl Send for Child {}
 impl Child {
     /// Attend la réponse. Dans tous les cas, fermer le job tue ensuite le processus.
     pub fn wait(
-        mut self,
+        self,
         budget: &Budget,
         cancel: &CancelToken,
     ) -> std::result::Result<Bitmap, PreviewError> {
-        let (send, receive) = mpsc::channel();
         let max_pixels = budget.output_pixels;
+        self.wait_for(budget, cancel, move |output| wire::read(output, max_pixels))
+    }
+
+    fn wait_for<T: Send + 'static>(
+        mut self,
+        budget: &Budget,
+        cancel: &CancelToken,
+        read: impl FnOnce(&mut File) -> std::result::Result<T, PreviewError> + Send + 'static,
+    ) -> std::result::Result<T, PreviewError> {
+        let (send, receive) = mpsc::channel();
         if let Some(mut output) = self.output.take() {
             std::thread::spawn(move || {
-                let _ = send.send(wire::read(&mut output, max_pixels));
+                let _ = send.send(read(&mut output));
             });
         }
         let deadline = Instant::now() + budget.time;
@@ -162,26 +222,25 @@ impl Child {
         Self::start_with(args, input, walls, &[])
     }
 
-    /// Lecteur vidéo, toujours dans le conteneur. Renvoie aussi le tube de commandes.
-    pub fn start_player(
-        extension: &str,
-        input: &File,
-        memory: HANDLE,
-        edge: u32,
-    ) -> Result<(Self, File)> {
+    /// Lecteur, toujours dans le conteneur. Renvoie aussi le tube de commandes.
+    pub fn start_player(job: Playing, input: &File, memory: HANDLE) -> Result<(Self, File)> {
         // SAFETY : poignées neuves, confiées à leurs propriétaires.
         unsafe {
             let (mut read, mut write) = (HANDLE::default(), HANDLE::default());
             CreatePipe(&mut read, &mut write, None, 0)?;
             let (read, write) = (Owned::new(read), OwnedHandle::from_raw_handle(write.0));
             let (read, memory) = (inheritable(*read)?, inheritable(memory)?);
-            let args = [
-                "play".to_string(),
-                extension.to_string(),
+            let channel = [
                 (memory.0 as isize).to_string(),
                 (read.0 as isize).to_string(),
-                edge.to_string(),
             ];
+            let mut args = match job {
+                Playing::Media { extension, edge } => {
+                    vec!["play".to_string(), extension.into(), edge.to_string()]
+                }
+                Playing::Animation => vec!["animate".to_string()],
+            };
+            args.extend(channel);
             let extra = [*memory, *read];
             let child = Self::start_with(&args, input, Walls::Container, &extra)?;
             Ok((child, write.into()))

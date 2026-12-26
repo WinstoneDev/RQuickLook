@@ -37,14 +37,20 @@ impl Format {
         )
     }
 
-    /// Extension canonique d'une vidéo, d'après le contenu et non le nom du fichier.
-    pub fn video(self) -> Option<&'static str> {
+    /// Extension canonique d'une vidéo ou d'un son, d'après le contenu et non le nom.
+    pub fn media(self) -> Option<&'static str> {
         match self {
             Self::Named("Vidéo MP4", _) => Some("mp4"),
             Self::Named("Vidéo QuickTime", _) => Some("mov"),
             Self::Named("Vidéo Matroska", _) => Some("mkv"),
             Self::Named("Vidéo AVI", _) => Some("avi"),
             Self::Named("Vidéo Windows Media", _) => Some("wmv"),
+            Self::Named("Audio MP3", _) => Some("mp3"),
+            Self::Named("Audio AAC", _) => Some("aac"),
+            Self::Named("Audio FLAC", _) => Some("flac"),
+            Self::Named("Audio WAV", _) => Some("wav"),
+            Self::Named("Audio M4A", _) => Some("m4a"),
+            Self::Named("Média Ogg", _) => Some("ogg"),
             _ => None,
         }
     }
@@ -136,12 +142,14 @@ pub fn detect(head: &[u8]) -> Format {
             Some(b"heic" | b"heix" | b"hevc" | b"mif1" | b"msf1" | b"avif" | b"avis") => {
                 Format::Heif
             }
-            Some(b"M4A ") => Format::Named("Audio M4A", "M4A audio"),
+            Some(b"M4A " | b"M4B ") => Format::Named("Audio M4A", "M4A audio"),
             Some(b"qt  ") => Format::Named("Vidéo QuickTime", "QuickTime video"),
             _ => Format::Named("Vidéo MP4", "MP4 video"),
         }
     } else if at(0, b"MZ") && head.contains(&0) {
         Format::Named("Programme Windows", "Windows program")
+    } else if let Some(format) = bare_audio(head) {
+        format
     } else {
         NAMED
             .iter()
@@ -149,6 +157,93 @@ pub fn detect(head: &[u8]) -> Format {
             .map_or(Format::Unknown, |(_, french, english)| {
                 Format::Named(french, english)
             })
+    }
+}
+
+/// Sons sans en-tête : deux trames successives doivent se suivre exactement.
+fn bare_audio(head: &[u8]) -> Option<Format> {
+    let next = |length: usize| {
+        let mask = |b: &[u8]| [b[0], b[1] & 0xFE];
+        head.get(length..length + 2).map(mask) == head.get(..2).map(mask)
+    };
+    let b: [u8; 6] = head.get(..6)?.try_into().ok()?;
+    if b[0] != 0xFF {
+        return None;
+    }
+    // AAC ADTS : la longueur de trame est écrite sur treize bits.
+    if b[1] & 0xF6 == 0xF0 {
+        let length = usize::from(b[3] & 3) << 11 | usize::from(b[4]) << 3 | usize::from(b[5]) >> 5;
+        return (length > 7 && next(length)).then_some(Format::Named("Audio AAC", "AAC audio"));
+    }
+    // MPEG couche III : longueur déduite du débit et de la fréquence.
+    if b[1] & 0xE6 != 0xE2 {
+        return None;
+    }
+    let version = b[1] >> 3 & 3;
+    let rate = |table: &[usize; 16]| table[usize::from(b[2] >> 4)] * 1000;
+    let (bitrate, samples, divide) = match version {
+        3 => (
+            rate(&[
+                0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0,
+            ]),
+            144,
+            1,
+        ),
+        1 => return None,
+        v => (
+            rate(&[
+                0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0,
+            ]),
+            72,
+            if v == 2 { 2 } else { 4 },
+        ),
+    };
+    let frequency = [44_100, 48_000, 32_000, 0][usize::from(b[2] >> 2 & 3)] / divide;
+    if bitrate == 0 || frequency == 0 {
+        return None;
+    }
+    let length = samples * bitrate / frequency + usize::from(b[2] >> 1 & 1);
+    next(length).then_some(Format::Named("Audio MP3", "MP3 audio"))
+}
+
+/// Vrai si un GIF contient, ou peut contenir au-delà de l'en-tête lu, plusieurs images.
+pub fn is_animated_gif(head: &[u8]) -> bool {
+    let table = |flags: u8| {
+        if flags & 0x80 != 0 {
+            3 << ((flags & 7) + 1)
+        } else {
+            0
+        }
+    };
+    let Some(flags) = head.get(10) else {
+        return false;
+    };
+    let mut at = 13 + table(*flags);
+    let mut images = 0;
+    // Suite de petits blocs précédés de leur longueur, close par un bloc vide.
+    let skip = |mut at: usize| loop {
+        match head.get(at) {
+            None => return usize::MAX - 16,
+            Some(0) => return at + 1,
+            Some(n) => at += 1 + usize::from(*n),
+        }
+    };
+    loop {
+        match head.get(at) {
+            Some(0x21) => at = skip(at + 2),
+            Some(0x2C) => {
+                images += 1;
+                if images == 2 {
+                    return true;
+                }
+                let Some(flags) = head.get(at + 9) else {
+                    return true;
+                };
+                at = skip(at + 11 + table(*flags));
+            }
+            Some(_) => return false,
+            None => return true,
+        }
     }
 }
 

@@ -2,7 +2,7 @@
 //!
 //! La fenêtre s'affiche sans prendre le focus : l'Explorateur garde le clavier,
 //! donc les flèches continuent d'y déplacer la sélection.
-use crate::content::{glyph, Content, VideoView};
+use crate::content::{glyph, Content, MediaView};
 use crate::explorer::{self, ExplorerSource};
 use crate::paint::{area, wide, Align, Area, Canvas, Painter, Palette, Style};
 use crate::player::Player;
@@ -13,8 +13,9 @@ use rquicklook::config::{Config, Language, Theme, Updates};
 use rquicklook::keys::{KeyAction, Shortcut};
 use rquicklook::lang::{self, plural, tr, Lang};
 use rquicklook::layout::{human_size, window_rect};
-use rquicklook::marking::Unit;
-use rquicklook::playback::{clock, Command};
+use rquicklook::marking::{Step, Unit};
+use rquicklook::page::{PageText, Word};
+use rquicklook::playback::{clock, rate_label, Command};
 use rquicklook::preview::{Kind, Payload, Preview, PreviewError, Request};
 use rquicklook::provider::{Budget, CancelToken, Engine};
 use rquicklook::search::{Search, MAX_QUERY};
@@ -66,6 +67,10 @@ const WM_FOLLOW: u32 = WM_APP + 4;
 const WM_SOURCE_GONE: u32 = WM_APP + 5;
 /// Le lecteur vidéo a envoyé une image ou changé d'état.
 const WM_MEDIA: u32 = WM_APP + 6;
+/// Demandes d'un lecteur d'écran : voir `accessibility`.
+const WM_INVOKE: u32 = WM_APP + 7;
+const WM_FOCUS: u32 = WM_APP + 8;
+const WM_SLIDE: u32 = WM_APP + 9;
 const TIMER_SLOW: usize = 1;
 const TIMER_FOLLOW: usize = 2;
 const TIMER_REFINE: usize = 3;
@@ -76,6 +81,12 @@ const TIMER_COPIED: usize = 6;
 const TIMER_CHECK: usize = 7;
 /// Installation reportée à la fin de l'aperçu.
 const TIMER_INSTALL: usize = 8;
+/// Reconnaissance du texte, une fois la page restée affichée.
+const TIMER_WORDS: usize = 9;
+/// Réglage à écrire une fois stabilisé.
+const TIMER_SAVE: usize = 10;
+const WORDS_MS: u32 = 250;
+const SAVE_MS: u32 = 600;
 const FIRST_CHECK_MS: u32 = 60_000;
 const CHECK_MS: u32 = 24 * 3600 * 1000;
 const INSTALL_MS: u32 = 30_000;
@@ -114,6 +125,8 @@ enum Input {
     Key(KeyAction, Instant),
     /// Résultat d'une recherche de mise à jour, et vrai si l'utilisateur l'a demandée.
     Update(std::io::Result<Found>, bool),
+    /// Mots reconnus sur une page.
+    Words(PathBuf, u32, Vec<Word>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,7 +147,16 @@ enum Action {
     Download,
     Play,
     Mute,
+    /// Vitesse suivante, puis retour à la plus lente : pour le bouton.
+    Speed,
+    Faster,
+    Slower,
+    Captions,
 }
+
+/// Curseurs exposés aux lecteurs d'écran.
+const SLIDER_TIME: u32 = 0;
+const SLIDER_VOLUME: u32 = 1;
 
 struct Button {
     action: Action,
@@ -159,6 +181,9 @@ enum Drag {
     Select((f32, f32)),
     /// Déplacement dans une vidéo.
     Seek,
+    Volume,
+    /// Sélection dans une page de document.
+    Words,
 }
 
 struct App {
@@ -193,6 +218,13 @@ struct App {
     high_surrogate: Option<u16>,
     config: Config,
     config_path: PathBuf,
+    /// La configuration a changé sans être encore écrite.
+    unsaved: bool,
+    captions: bool,
+    /// Animation suspendue par l'utilisateur.
+    paused: bool,
+    /// Reconnaissance de texte en cours.
+    reading: CancelToken,
     /// L'utilisateur a déplacé la fenêtre : ne plus la recentrer.
     placed: bool,
     hooks: Vec<HWINEVENTHOOK>,
@@ -284,10 +316,26 @@ pub fn wake_media() {
     post(WM_MEDIA, 0);
 }
 
+pub fn invoke_control(id: u32) {
+    post(WM_INVOKE, id as isize);
+}
+
+pub fn focus_control(id: u32) {
+    post(WM_FOCUS, id as isize);
+}
+
+pub fn set_slider(id: u32, value: f64) {
+    post_two(WM_SLIDE, id as usize, (value * 1000.0) as isize);
+}
+
 fn post(message: u32, value: isize) {
+    post_two(message, 0, value);
+}
+
+fn post_two(message: u32, first: usize, second: isize) {
     let window = HWND(WINDOW.load(Ordering::Relaxed) as *mut _);
     // SAFETY : envoi asynchrone ; une fenêtre détruite renvoie une erreur ignorée.
-    let _ = unsafe { PostMessageW(Some(window), message, WPARAM(0), LPARAM(value)) };
+    let _ = unsafe { PostMessageW(Some(window), message, WPARAM(first), LPARAM(second)) };
 }
 
 /// Les messages envoyés pendant un traitement (déplacement, activation) reviennent
@@ -363,6 +411,10 @@ impl App {
             high_surrogate: None,
             config,
             config_path,
+            unsaved: false,
+            captions: true,
+            paused: false,
+            reading: CancelToken::default(),
             placed: false,
             hooks: Vec::new(),
             pressed_at: None,
@@ -448,7 +500,7 @@ impl App {
     /// Hauteur réservée en bas : avertissement d'extrait ou barre de lecture.
     fn footer(&self) -> f32 {
         match &self.content {
-            Content::Video(_) => CONTROLS,
+            Content::Media(_) => CONTROLS,
             _ if self.truncated => NOTICE,
             _ => 0.0,
         }
@@ -473,6 +525,16 @@ impl App {
                     self.arriving = None;
                 }
                 Input::Update(result, asked) => self.on_update(result, asked),
+                Input::Words(path, page, words) => {
+                    let wanted = self.current.as_ref() == Some(&(path, page));
+                    if let Content::Bitmap(b) = &mut self.content {
+                        if wanted && !words.is_empty() {
+                            b.words = Some(PageText::new(words));
+                            self.expose("");
+                            self.redraw();
+                        }
+                    }
+                }
                 Input::Key(KeyAction::Close, _) => self.handle(Event::Close),
                 Input::Key(_, at) => {
                     self.pressed_at = Some(at);
@@ -550,6 +612,7 @@ impl App {
             .to_string_lossy();
         let name = rquicklook::text::display_name(&name);
         self.truncated = false;
+        self.reading.cancel();
         let mut same_file = false;
         if self.session.phase() == Phase::Loading {
             // Une page ou une finesse en cours garde l'ancien rendu à l'écran.
@@ -575,9 +638,22 @@ impl App {
                         content.inherit(&self.content, *page == shown.page);
                     }
                     if let Some(player) = self.arriving.take() {
-                        player.send(Command::Volume(f64::from(u8::from(self.config.sound))));
-                        player.send(Command::Play);
-                        content = Content::Video(Box::new(VideoView::new(player)));
+                        self.paused = false;
+                        match (&mut content, &preview.payload) {
+                            (Content::Bitmap(b), _) => b.animate(player),
+                            (_, Payload::Media(media)) => {
+                                player.send(Command::Volume(self.loudness()));
+                                player.send(Command::Play);
+                                let view = MediaView::new(player, media.clone());
+                                content = Content::Media(Box::new(view));
+                            }
+                            _ => {}
+                        }
+                    }
+                    let unread = matches!(&content, Content::Bitmap(b) if b.words.is_none());
+                    if unread && preview.kind == Kind::Pdf {
+                        // SAFETY : minuteur de notre fenêtre.
+                        unsafe { SetTimer(Some(self.window), TIMER_WORDS, WORDS_MS, None) };
                     }
                     self.content = content;
                 }
@@ -653,7 +729,8 @@ impl App {
         let notice = self.footer() * s;
         // Les commandes de page et de zoom doivent laisser place au titre.
         let narrowest = match &self.content {
-            Content::Bitmap(b) if b.bitmap.pages > 1 => 640.0,
+            Content::Bitmap(b) if b.bitmap.pages > 1 => 680.0,
+            Content::Media(_) => 600.0,
             _ => 480.0,
         };
         window_rect((w, h + HEADER * s + notice), (narrowest, 260.0), monitor)
@@ -680,6 +757,7 @@ impl App {
                 TIMER_REFINE,
                 TIMER_SCROLL,
                 TIMER_COPIED,
+                TIMER_WORDS,
             ] {
                 let _ = KillTimer(Some(self.window), timer);
             }
@@ -688,6 +766,8 @@ impl App {
                 PostQuitMessage(0);
             }
         }
+        self.reading.cancel();
+        self.save_pending();
         SOURCE.store(0, Ordering::Relaxed);
         FOLLOWING.store(false, Ordering::Relaxed);
         self.content = Content::Empty;
@@ -823,28 +903,77 @@ impl App {
         let title = format!("{} – {}", self.header.title, self.header.subtitle);
         // SAFETY : chaîne valide pendant l'appel.
         let _ = unsafe { SetWindowTextW(self.window, &wide(&title)) };
-        accessibility::changed(self.window, &self.description());
+        let body: String = self.lines().join("\n").chars().take(4000).collect();
+        self.expose(&format!(
+            "{}. {}. {body}",
+            self.header.title, self.header.subtitle
+        ));
     }
 
-    /// Ce qu'un lecteur d'écran doit pouvoir lire.
-    fn description(&self) -> String {
-        let body = match self.session.shown().map(|s| &s.outcome) {
-            Some(Ok(p)) => match &p.payload {
-                Payload::Text(t) => t.text.chars().take(4000).collect(),
-                Payload::Info(i) => i.message.clone(),
-                Payload::Listing(l) => l
-                    .entries
-                    .iter()
-                    .take(100)
-                    .map(|e| e.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                Payload::Bitmap(_) | Payload::Video(_) => String::new(),
-            },
-            Some(Err(e)) => e.to_string(),
-            None => String::new(),
+    /// Met à jour ce que lit un lecteur d'écran, et annonce `said`.
+    fn expose(&self, said: &str) {
+        let title = format!("{}. {}", self.header.title, self.header.subtitle);
+        accessibility::content(self.window, title, self.lines(), said);
+    }
+
+    /// Contenu sous forme de lignes de texte.
+    fn lines(&self) -> Vec<String> {
+        const WIDEST: usize = 2000;
+        let most = accessibility::MAX_LINES;
+        let short = |line: &str| line.chars().take(WIDEST).collect::<String>();
+        let split = |text: &str| -> Vec<String> {
+            let lines = text.lines().filter(|l| !l.trim().is_empty());
+            lines.take(most).map(short).collect()
         };
-        format!("{}. {}. {body}", self.header.title, self.header.subtitle)
+        if let Content::Bitmap(b) = &self.content {
+            return b.words.as_ref().map_or(Vec::new(), |w| split(&w.text()));
+        }
+        match self.session.shown().map(|s| &s.outcome) {
+            _ if self.session.phase() == Phase::Loading => Vec::new(),
+            Some(Ok(p)) => match &p.payload {
+                Payload::Text(t) => split(&t.text),
+                Payload::Info(i) => std::iter::once(i.message.clone())
+                    .chain(
+                        i.rows
+                            .iter()
+                            .map(|(name, value)| format!("{name} : {value}")),
+                    )
+                    .collect(),
+                Payload::Listing(l) => {
+                    let names = l.entries.iter().map(|e| e.name.clone());
+                    names.take(most).collect()
+                }
+                Payload::Bitmap(_) | Payload::Media(_) => Vec::new(),
+            },
+            Some(Err(e)) => vec![e.to_string()],
+            None => Vec::new(),
+        }
+    }
+
+    /// Lit le texte de la page affichée, dans un autre thread et le processus isolé.
+    fn read_words(&mut self) {
+        let (Some((path, page)), Some(shown)) = (self.current.clone(), self.session.shown()) else {
+            return;
+        };
+        self.reading = CancelToken::default();
+        let (cancel, engine) = (self.reading.clone(), self.engine.clone());
+        let events = self.outbox.clone();
+        let request = Request {
+            generation: shown.selection.generation,
+            path,
+            page,
+            max_edge: 0,
+            allow_download: false,
+        };
+        std::thread::spawn(move || {
+            // Une page sans texte lisible garde simplement son comportement d'image.
+            if let Ok(words) = engine.words(&request, &cancel) {
+                if !cancel.is_cancelled() {
+                    let _ = events.send(Input::Words(request.path, page, words));
+                    wake();
+                }
+            }
+        });
     }
 
     // --- Commandes -----------------------------------------------------------
@@ -912,7 +1041,7 @@ impl App {
             }
             Action::Download => self.handle(Event::AllowDownload),
             Action::Play => {
-                if let Content::Video(v) = &self.content {
+                if let Content::Media(v) = &self.content {
                     let state = v.player.state();
                     let resume = state.paused || state.ended;
                     v.player.send(if resume {
@@ -929,15 +1058,67 @@ impl App {
                 }
             }
             Action::Mute => {
-                self.config.sound = !self.config.sound;
-                self.save_config();
-                if let Content::Video(v) = &self.content {
-                    let volume = f64::from(u8::from(self.config.sound));
-                    v.player.send(Command::Volume(volume));
+                // Rétablir un son réglé à zéro n'aurait aucun effet audible.
+                let volume = match self.config.volume {
+                    0 if !self.audible() => 50,
+                    volume => volume,
+                };
+                self.set_volume(volume, !self.audible());
+            }
+            Action::Speed | Action::Faster | Action::Slower => {
+                if let Content::Media(v) = &mut self.content {
+                    v.change_rate(action != Action::Slower, action == Action::Speed);
+                    accessibility::notify(self.window, rate_label(v.rate));
                 }
+            }
+            Action::Captions => {
+                self.captions = !self.captions;
+                let said = if self.captions {
+                    tr("Sous-titres affichés", "Subtitles shown")
+                } else {
+                    tr("Sous-titres masqués", "Subtitles hidden")
+                };
+                accessibility::notify(self.window, said);
             }
         }
         self.redraw();
+    }
+
+    fn audible(&self) -> bool {
+        self.config.sound && self.config.volume > 0
+    }
+
+    /// Volume transmis au lecteur, de 0 à 1.
+    fn loudness(&self) -> f64 {
+        if self.config.sound {
+            f64::from(self.config.volume) / 100.0
+        } else {
+            0.0
+        }
+    }
+
+    fn set_volume(&mut self, volume: u32, sound: bool) {
+        self.config.volume = volume.min(100);
+        self.config.sound = sound;
+        self.unsaved = true;
+        // SAFETY : minuteur de notre fenêtre.
+        unsafe { SetTimer(Some(self.window), TIMER_SAVE, SAVE_MS, None) };
+        if let Content::Media(v) = &self.content {
+            v.player.send(Command::Volume(self.loudness()));
+        }
+        self.redraw();
+    }
+
+    /// Monte ou baisse le son d'un pas, et le rétablit s'il était coupé.
+    fn turn_volume(&mut self, by: i32) {
+        let volume = self.config.volume.saturating_add_signed(by);
+        self.set_volume(volume, by > 0 || self.config.sound);
+    }
+
+    fn save_pending(&mut self) {
+        if std::mem::take(&mut self.unsaved) {
+            self.save_config();
+        }
     }
 
     /// Cherche une nouvelle version sans bloquer l'interface.
@@ -1002,14 +1183,19 @@ impl App {
 
     /// Nouvelle image, ou arrêt du lecteur.
     fn on_media(&mut self) {
-        let Content::Video(v) = &mut self.content else {
+        if let Content::Bitmap(b) = &mut self.content {
+            b.refresh();
+            self.redraw();
+            return;
+        }
+        let Content::Media(v) = &mut self.content else {
             return;
         };
         if v.player.is_closed() {
             self.content = Content::Failed(
                 tr(
-                    "La lecture de cette vidéo s’est interrompue.",
-                    "Playback of this video stopped.",
+                    "La lecture de ce fichier s’est interrompue.",
+                    "Playback of this file stopped.",
                 )
                 .into(),
             );
@@ -1022,16 +1208,33 @@ impl App {
 
     /// Piste de la barre de lecture.
     fn track(&self) -> Option<Area> {
-        let Content::Video(v) = &self.content else {
+        let Content::Media(v) = &self.content else {
             return None;
         };
         let s = self.scale();
         let (w, h) = self.client();
         let time = Self::time_width(v.player.state().duration) * s;
-        let mute = if v.player.state().audio { 46.0 } else { 14.0 };
+        // Vitesse, puis sous-titres et son s'il y en a : voir `arrange`.
+        let captions = if v.media.cues.is_empty() { 0.0 } else { 38.0 };
+        let sound = if v.player.state().audio { 126.0 } else { 0.0 };
         let left = 52.0 * s + time;
-        let right = w - mute * s - time;
+        let right = w - (52.0 + captions + sound) * s - time;
         (right > left).then(|| area(left, h - CONTROLS * s, right, h))
+    }
+
+    /// Piste du volume, à droite de la barre de lecture.
+    fn volume_track(&self) -> Option<Area> {
+        let sound = matches!(&self.content, Content::Media(v) if v.player.state().audio);
+        let s = self.scale();
+        let (w, h) = self.client();
+        sound.then(|| area(w - 90.0 * s, h - CONTROLS * s, w - 18.0 * s, h))
+    }
+
+    fn drag_volume(&mut self, x: f32) {
+        if let Some(track) = self.volume_track() {
+            let share = (x - track.left) / (track.right - track.left);
+            self.set_volume((share.clamp(0.0, 1.0) * 100.0).round() as u32, true);
+        }
     }
 
     /// Place d'une durée écrite, marges comprises.
@@ -1041,7 +1244,7 @@ impl App {
 
     fn seek_to(&mut self, x: f32) {
         let track = self.track();
-        if let (Content::Video(v), Some(track)) = (&mut self.content, track) {
+        if let (Content::Media(v), Some(track)) = (&mut self.content, track) {
             let share = (x - track.left) / (track.right - track.left);
             let duration = v.player.state().duration;
             v.seek(f64::from(share.clamp(0.0, 1.0)) * duration);
@@ -1105,10 +1308,15 @@ impl App {
     }
 
     fn copy(&mut self) {
-        let Content::Text(t) = &self.content else {
-            return;
+        let text = match &self.content {
+            Content::Text(t) => t.to_copy(),
+            Content::Bitmap(b) => match &b.words {
+                Some(words) => &words.to_copy(),
+                None => return,
+            },
+            _ => return,
         };
-        let done = clipboard::copy(self.window, t.to_copy()).is_ok();
+        let done = clipboard::copy(self.window, text).is_ok();
         self.copied = Some(done);
         accessibility::notify(
             self.window,
@@ -1268,9 +1476,10 @@ impl App {
                 return true;
             }
             if key == VK_RETURN {
-                if matches!(self.content, Content::Video(_)) {
+                if matches!(self.content, Content::Media(_)) {
                     self.act(Action::Play);
                 }
+                self.toggle_animation();
                 if matches!(&self.content, Content::Info(i) if i.download) {
                     self.act(Action::Download);
                 }
@@ -1288,14 +1497,24 @@ impl App {
                     self.redraw();
                     return true;
                 }
-                (Content::Text(_), VK_C | VK_INSERT) => {
+                (Content::Text(_) | Content::Bitmap(_), VK_C | VK_INSERT) => {
                     self.copy();
+                    return true;
+                }
+                (Content::Bitmap(b), VK_A) => {
+                    if let Some(words) = &mut b.words {
+                        words.pick_all();
+                        self.redraw();
+                    }
                     return true;
                 }
                 _ => {}
             }
         }
         let (view, cell, scale) = (self.view(), self.cell(), self.scale());
+        if pressed.shift && !pressed.alt && self.extend_by_key(key, pressed.ctrl) {
+            return true;
+        }
         if let Content::Bitmap(b) = &mut self.content {
             let step = 60.0 * scale;
             let zoomed = b.viewport.zoom > 1.0;
@@ -1313,11 +1532,15 @@ impl App {
             self.redraw();
             return true;
         }
-        if let Content::Video(v) = &mut self.content {
+        if let Content::Media(v) = &mut self.content {
             let to = match key {
                 VK_RIGHT => v.position() + JUMP,
                 VK_LEFT => v.position() - JUMP,
                 VK_HOME => 0.0,
+                VK_UP | VK_DOWN => {
+                    self.turn_volume(if key == VK_UP { 5 } else { -5 });
+                    return true;
+                }
                 VK_MEDIA_PLAY_PAUSE => {
                     self.act(Action::Play);
                     return true;
@@ -1351,6 +1574,42 @@ impl App {
         true
     }
 
+    /// Maj + flèches, Origine, Fin ou page : étend la sélection du texte.
+    fn extend_by_key(&mut self, key: VIRTUAL_KEY, ctrl: bool) -> bool {
+        let (view, cell, scale) = (self.view(), self.cell(), self.scale());
+        let page = self.content.page_rows(view, cell, scale) as isize;
+        let Content::Text(t) = &mut self.content else {
+            return false;
+        };
+        let across = if ctrl { Step::Word } else { Step::Char };
+        let edge = if ctrl { Step::Text } else { Step::Line };
+        match key {
+            VK_RIGHT | VK_LEFT => t.step_mark(across, key == VK_RIGHT),
+            VK_HOME | VK_END => t.step_mark(edge, key == VK_END),
+            VK_DOWN => t.move_mark_rows(1),
+            VK_UP => t.move_mark_rows(-1),
+            VK_NEXT => t.move_mark_rows(page),
+            VK_PRIOR => t.move_mark_rows(-page),
+            _ => return false,
+        }
+        accessibility::selected(self.window, t.marked());
+        self.redraw();
+        true
+    }
+
+    fn toggle_animation(&mut self) {
+        if let Content::Bitmap(b) = &mut self.content {
+            if let Some(resumed) = b.toggle(&mut self.paused) {
+                let said = if resumed {
+                    tr("Lecture", "Playing")
+                } else {
+                    tr("Pause", "Paused")
+                };
+                accessibility::notify(self.window, said);
+            }
+        }
+    }
+
     /// Commandes désignées par leur caractère, donc indépendantes de la disposition.
     fn character(&mut self, c: char) {
         if self.search().is_some() {
@@ -1367,8 +1626,14 @@ impl App {
             '0' if bitmap => self.zoom(0.0, (0.0, 0.0)),
             'r' if bitmap => self.act(Action::Rotate),
             'w' if matches!(self.content, Content::Text(_)) => self.act(Action::Wrap),
-            'k' if matches!(self.content, Content::Video(_)) => self.act(Action::Play),
-            'm' if matches!(self.content, Content::Video(_)) => self.act(Action::Mute),
+            'k' if matches!(self.content, Content::Media(_)) => self.act(Action::Play),
+            'm' if matches!(self.content, Content::Media(_)) => self.act(Action::Mute),
+            '>' if matches!(self.content, Content::Media(_)) => self.act(Action::Faster),
+            '<' if matches!(self.content, Content::Media(_)) => self.act(Action::Slower),
+            's' if matches!(&self.content, Content::Media(v) if !v.media.cues.is_empty()) => {
+                self.act(Action::Captions);
+            }
+            'k' if bitmap => self.toggle_animation(),
             't' => self.act(Action::Theme),
             _ => {}
         }
@@ -1394,10 +1659,8 @@ impl App {
             (Some(i), false) => (i + 1) % count,
             (Some(i), true) => (i + count - 1) % count,
         };
+        // Annoncé au prochain dessin, avec les autres commandes.
         self.focus = Some(actions[next]);
-        if let Some(b) = self.buttons.iter().find(|b| Some(b.action) == self.focus) {
-            accessibility::changed(self.window, b.label);
-        }
         self.redraw();
     }
 
@@ -1428,6 +1691,13 @@ impl App {
                 self.redraw();
             }
             Some(Drag::Seek) => self.seek_to(x),
+            Some(Drag::Volume) => self.drag_volume(x),
+            Some(Drag::Words) => {
+                if let Content::Bitmap(b) = &mut self.content {
+                    b.extend_words(view, x, y);
+                    self.redraw();
+                }
+            }
             Some(Drag::Select(_)) => {
                 self.drag = Some(Drag::Select((x, y)));
                 self.extend_selection();
@@ -1495,8 +1765,20 @@ impl App {
         }
     }
 
+    /// Commence une sélection dans un document ; faux s'il n'y a pas de mot sous la souris.
+    fn begin_words(&mut self, x: f32, y: f32) -> bool {
+        let view = self.view();
+        match &mut self.content {
+            Content::Bitmap(b) if inside(&view, x, y) => b.begin_words(view, x, y),
+            _ => false,
+        }
+    }
+
     fn over_text(&self, x: f32, y: f32) -> bool {
         let mut text = self.view();
+        if let Content::Bitmap(b) = &self.content {
+            return inside(&text, x, y) && b.over_word(text, x, y);
+        }
         text.right -= 12.0 * self.scale();
         matches!(self.content, Content::Text(_))
             && inside(&text, x, y)
@@ -1520,6 +1802,9 @@ impl App {
             };
             self.drag = Some(Drag::Scroll(grip));
             self.mouse_move(x, y);
+        } else if self.begin_words(x, y) {
+            self.drag = Some(Drag::Words);
+            self.redraw();
         } else if self.over_text(x, y) {
             let unit = self.click_unit(x, y, double);
             if let Content::Text(t) = &mut self.content {
@@ -1534,10 +1819,15 @@ impl App {
         } else if self.track().is_some_and(|t| inside(&t, x, y)) {
             self.drag = Some(Drag::Seek);
             self.seek_to(x);
-        } else if matches!(self.content, Content::Video(_)) && inside(&view, x, y) {
+        } else if self.volume_track().is_some_and(|t| inside(&t, x, y)) {
+            self.drag = Some(Drag::Volume);
+            self.drag_volume(x);
+        } else if matches!(self.content, Content::Media(_)) && inside(&view, x, y) {
             self.act(Action::Play);
         } else if matches!(self.content, Content::Bitmap(_)) && inside(&view, x, y) {
             self.drag = Some(Drag::Pan((x, y)));
+            // `begin_words` vient d'effacer la sélection.
+            self.redraw();
         }
         if self.drag.is_some() {
             // SAFETY : capture libérée au relâchement du bouton.
@@ -1549,6 +1839,10 @@ impl App {
         let (view, cell, scale) = (self.view(), self.cell(), self.scale());
         let ctrl = flags & MK_CONTROL.0 != 0;
         let shift = flags & MK_SHIFT.0 != 0;
+        if matches!(self.content, Content::Media(_)) {
+            self.turn_volume((notches * 5.0).round() as i32);
+            return;
+        }
         if let Content::Bitmap(b) = &mut self.content {
             let document = b.bitmap.pages > 1;
             if ctrl || !document {
@@ -1658,6 +1952,17 @@ impl App {
             true,
         );
         let mut pages = None;
+        let copy = || match self.copied {
+            None => ("\u{E8C8}", tr("Copier (Ctrl+C)", "Copy (Ctrl+C)")),
+            Some(true) => ("\u{E73E}", tr("Copié", "Copied")),
+            Some(false) => (
+                "\u{E7BA}",
+                tr(
+                    "Copie impossible : presse-papiers occupé",
+                    "Copy failed: clipboard is busy",
+                ),
+            ),
+        };
         match &self.content {
             Content::Text(_) => {
                 add(
@@ -1666,17 +1971,7 @@ impl App {
                     tr("Retour à la ligne (W)", "Wrap lines (W)"),
                     true,
                 );
-                let (glyph, label) = match self.copied {
-                    None => ("\u{E8C8}", tr("Copier (Ctrl+C)", "Copy (Ctrl+C)")),
-                    Some(true) => ("\u{E73E}", tr("Copié", "Copied")),
-                    Some(false) => (
-                        "\u{E7BA}",
-                        tr(
-                            "Copie impossible : presse-papiers occupé",
-                            "Copy failed: clipboard is busy",
-                        ),
-                    ),
-                };
+                let (glyph, label) = copy();
                 add(Action::Copy, glyph, label, true);
                 add(
                     Action::Find,
@@ -1686,6 +1981,10 @@ impl App {
                 );
             }
             Content::Bitmap(b) => {
+                if b.words.is_some() {
+                    let (glyph, label) = copy();
+                    add(Action::Copy, glyph, label, true);
+                }
                 add(
                     Action::Rotate,
                     "\u{E7AD}",
@@ -1792,7 +2091,7 @@ impl App {
                 });
             }
         }
-        if let Content::Video(v) = &self.content {
+        if let Content::Media(v) = &self.content {
             let state = v.player.state();
             let (width, height) = self.client();
             let size = 36.0 * s;
@@ -1812,14 +2111,31 @@ impl App {
                 ("\u{E769}", tr("Pause (Entrée)", "Pause (Enter)"))
             };
             place(Action::Play, 10.0 * s, glyph, label);
+            // De droite à gauche : volume, son, sous-titres, vitesse.
+            let mut right = width - 10.0 * s;
             if state.audio {
-                let (glyph, label) = if self.config.sound {
+                right -= 88.0 * s;
+                let (glyph, label) = if self.audible() {
                     ("\u{E767}", tr("Couper le son (M)", "Mute (M)"))
                 } else {
                     ("\u{E74F}", tr("Rétablir le son (M)", "Unmute (M)"))
                 };
-                place(Action::Mute, width - 10.0 * s - size, glyph, label);
+                right -= size;
+                place(Action::Mute, right, glyph, label);
+                right -= 2.0 * s;
             }
+            if !v.media.cues.is_empty() {
+                right -= size;
+                let label = if self.captions {
+                    tr("Masquer les sous-titres (S)", "Hide subtitles (S)")
+                } else {
+                    tr("Afficher les sous-titres (S)", "Show subtitles (S)")
+                };
+                place(Action::Captions, right, "\u{E7F0}", label);
+                right -= 2.0 * s;
+            }
+            let label = tr("Vitesse de lecture (< et >)", "Playback speed (< and >)");
+            place(Action::Speed, right - size, rate_label(v.rate), label);
         }
         self.buttons = buttons;
         if self
@@ -1831,9 +2147,66 @@ impl App {
         pages
     }
 
+    /// Donne aux lecteurs d'écran les commandes telles qu'elles sont dessinées.
+    fn expose_controls(&self) {
+        let place = |r: Area| (r.left, r.top, r.right, r.bottom);
+        let controls = self.buttons.iter().map(|b| accessibility::Control {
+            id: b.action as u32,
+            label: b.label,
+            place: place(b.rect),
+            enabled: b.enabled,
+        });
+        let mut sliders = Vec::new();
+        if let (Content::Media(v), Some(track)) = (&self.content, self.track()) {
+            sliders.push(accessibility::Slider {
+                id: SLIDER_TIME,
+                label: tr("Position, en secondes", "Position, in seconds"),
+                place: place(track),
+                value: v.position(),
+                max: v.player.state().duration,
+                step: JUMP,
+            });
+        }
+        if let Some(track) = self.volume_track() {
+            sliders.push(accessibility::Slider {
+                id: SLIDER_VOLUME,
+                label: "Volume",
+                place: place(track),
+                value: self.loudness() * 100.0,
+                max: 100.0,
+                step: 5.0,
+            });
+        }
+        let shown = accessibility::Controls {
+            view: place(self.view()),
+            controls: controls.collect(),
+            sliders,
+            focus: self.focus.map(|a| a as u32),
+        };
+        accessibility::controls(self.window, shown);
+    }
+
+    /// Commande encore présente et utilisable, d'après son numéro.
+    fn control(&self, id: isize) -> Option<Action> {
+        let mut usable = self.buttons.iter().filter(|b| b.enabled);
+        usable.find(|b| b.action as isize == id).map(|b| b.action)
+    }
+
+    fn slide(&mut self, id: u32, value: f64) {
+        match (id, &mut self.content) {
+            (SLIDER_TIME, Content::Media(v)) => v.seek(value),
+            (SLIDER_VOLUME, _) => self.set_volume(value.round() as u32, true),
+            _ => {}
+        }
+        self.redraw();
+    }
+
     fn paint(&mut self) {
         let pages = self.arrange();
+        self.expose_controls();
         let view = self.view();
+        let (volume, captions) = (self.volume_track(), self.captions);
+        let level = self.loudness() as f32;
         let (scale, palette, wrap) = (self.scale(), self.palette, self.config.wrap);
         let track = self.track();
         let find = self.find_bar().zip(self.search().map(|s| {
@@ -1855,12 +2228,15 @@ impl App {
             Content::Bitmap(b) => format!("{}{} · ", b.percent(view), tr(" %", "%")),
             _ => String::new(),
         };
-        painter.moving = matches!(content, Content::Video(_));
+        painter.moving = matches!(content, Content::Media(v) if v.media.size.is_some());
         let result = painter.frame(palette, scale, |c| {
-            content.draw(c, view, wrap)?;
+            content.draw(c, view, wrap, captions)?;
             draw_header(c, header, &zoom, buttons, pages.as_ref());
-            if let Content::Video(v) = &*content {
+            if let Content::Media(v) = &*content {
                 draw_controls(c, v, track);
+                if let Some(volume) = volume {
+                    draw_slider(c, volume, level);
+                }
             }
             if *truncated {
                 let (w, h) = c.size();
@@ -1945,7 +2321,7 @@ fn draw_header(
 }
 
 /// Fond, temps écoulé, piste et durée de la barre de lecture.
-fn draw_controls(c: &Canvas, video: &VideoView, track: Option<Area>) {
+fn draw_controls(c: &Canvas, video: &MediaView, track: Option<Area>) {
     let s = c.scale;
     let p = &c.palette;
     let (w, h) = c.size();
@@ -1963,15 +2339,31 @@ fn draw_controls(c: &Canvas, video: &VideoView, track: Option<Area>) {
         let place = area(left, top, left + width, h);
         c.text(&text, place, Style::Small, Align::Center, p.muted);
     }
-    let middle = ((track.top + track.bottom) / 2.0).round();
-    let line = |right: f32| area(track.left, middle - 2.0 * s, right, middle + 2.0 * s);
-    c.round(line(track.right), 2.0 * s, p.line);
     if duration > 0.0 {
-        let at = track.left + (track.right - track.left) * (position / duration) as f32;
-        c.round(line(at), 2.0 * s, p.accent);
-        let r = 6.0 * s;
-        c.round(area(at - r, middle - r, at + r, middle + r), r, p.accent);
+        draw_slider(c, track, (position / duration) as f32);
+    } else {
+        draw_track(c, track);
     }
+}
+
+fn draw_track(c: &Canvas, track: Area) {
+    let s = c.scale;
+    let middle = ((track.top + track.bottom) / 2.0).round();
+    let line = area(track.left, middle - 2.0 * s, track.right, middle + 2.0 * s);
+    c.round(line, 2.0 * s, c.palette.line);
+}
+
+/// Piste et curseur ; `share` va de 0 à 1.
+fn draw_slider(c: &Canvas, track: Area, share: f32) {
+    let s = c.scale;
+    let color = c.palette.accent;
+    let middle = ((track.top + track.bottom) / 2.0).round();
+    let at = track.left + (track.right - track.left) * share.clamp(0.0, 1.0);
+    draw_track(c, track);
+    let done = area(track.left, middle - 2.0 * s, at, middle + 2.0 * s);
+    c.round(done, 2.0 * s, color);
+    let r = 6.0 * s;
+    c.round(area(at - r, middle - r, at + r, middle + r), r, color);
 }
 
 fn draw_button(c: &Canvas, button: &Button, hovered: bool, focused: bool) {
@@ -1990,11 +2382,17 @@ fn draw_button(c: &Canvas, button: &Button, hovered: bool, focused: bool) {
         if hovered {
             c.round(button.rect, 6.0 * s, p.hover);
         }
-        let mut color = p.text;
-        if !button.enabled {
-            color.a = 0.3;
-        }
-        c.text(button.glyph, button.rect, Style::Icon, Align::Center, color);
+        let color = match (button.enabled, hovered) {
+            (false, _) => p.disabled,
+            (_, true) => p.hovered_text,
+            _ => p.text,
+        };
+        // Les pictogrammes occupent la zone privée d'Unicode ; le reste est du texte.
+        let picture = button
+            .glyph
+            .starts_with(|c| ('\u{E000}'..'\u{F900}').contains(&c));
+        let style = if picture { Style::Icon } else { Style::Small };
+        c.text(button.glyph, button.rect, style, Align::Center, color);
     }
     if focused {
         let r = button.rect;
@@ -2101,7 +2499,11 @@ fn describe(preview: &Preview) -> Header {
                 plural(l.total)
             ));
         }
-        Payload::Video((w, h)) => parts.push(format!("{w} × {h}")),
+        Payload::Media(m) => {
+            if let Some((w, h)) = m.size {
+                parts.push(format!("{w} × {h}"));
+            }
+        }
         Payload::Info(_) => {}
     }
     if let Some(size) = preview.details.size {
@@ -2144,6 +2546,21 @@ fn high_contrast() -> bool {
     }
     .is_ok()
         && info.dwFlags.contains(HCF_HIGHCONTRASTON)
+}
+
+/// Réglage « Effets d'animation » de Windows, que suivent les GIF.
+pub fn animations_wanted() -> bool {
+    let mut wanted = BOOL::from(true);
+    // SAFETY : lit un réglage système dans une variable locale.
+    let _ = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&raw mut wanted).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    wanted.as_bool()
 }
 
 fn system_is_light() -> bool {
@@ -2242,6 +2659,16 @@ unsafe extern "system" fn procedure(
         WM_PAINT => with_app(App::paint),
         WM_WAKE => with_app(App::drain),
         WM_MEDIA => with_app(App::on_media),
+        WM_INVOKE => with_app(|app| {
+            if let Some(action) = app.control(lparam.0) {
+                app.act(action);
+            }
+        }),
+        WM_FOCUS => with_app(|app| {
+            app.focus = app.control(lparam.0);
+            app.redraw();
+        }),
+        WM_SLIDE => with_app(|app| app.slide(wparam.0 as u32, lparam.0 as f64 / 1000.0)),
         WM_FOLLOW => {
             // Une lecture déjà prévue absorbe la rafale ; la reporter figerait
             // l'aperçu tant qu'une flèche reste enfoncée.
@@ -2266,6 +2693,8 @@ unsafe extern "system" fn procedure(
                 TIMER_CHECK => app.check_update(false),
                 TIMER_INSTALL => app.install_update(),
                 TIMER_SCROLL => app.extend_selection(),
+                TIMER_WORDS => app.read_words(),
+                TIMER_SAVE => app.save_pending(),
                 TIMER_COPIED => {
                     app.copied = None;
                     app.redraw();

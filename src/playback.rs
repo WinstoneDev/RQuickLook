@@ -1,4 +1,4 @@
-//! Lecture vidéo : messages échangés avec le lecteur isolé, taille et horloge.
+//! Lecture vidéo et audio : messages échangés avec le lecteur isolé, taille et horloge.
 //!
 //! Les images passent par une mémoire partagée découpée en `SLOTS` emplacements de
 //! `MAX_PIXELS`. Le lecteur n'écrit que dans un emplacement libre ; l'hôte le rend
@@ -25,6 +25,20 @@ pub enum Command {
     Size(u32, u32),
     /// L'hôte n'utilise plus cet emplacement.
     Release(u8),
+    /// Vitesse, 1 pour la normale.
+    Rate(f64),
+}
+
+/// Vitesses proposées, de la plus lente à la plus rapide.
+pub const RATES: [f64; 6] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+/// Place de la vitesse normale dans `RATES`.
+pub const NORMAL_RATE: usize = 2;
+
+/// « 1,25× »
+pub fn rate_label(rate: usize) -> &'static str {
+    let french = ["0,5×", "0,75×", "1×", "1,25×", "1,5×", "2×"];
+    let english = ["0.5×", "0.75×", "1×", "1.25×", "1.5×", "2×"];
+    crate::lang::tr(french, english)[rate.min(RATES.len() - 1)]
 }
 
 impl Command {
@@ -37,6 +51,7 @@ impl Command {
             Self::Volume(v) => (4, v.to_bits()),
             Self::Size(w, h) => (5, pair(w, h)),
             Self::Release(slot) => (6, slot.into()),
+            Self::Rate(r) => (7, r.to_bits()),
         };
         let mut message = [0; 12];
         message[..4].copy_from_slice(&code.to_le_bytes());
@@ -55,6 +70,7 @@ impl Command {
             4 => Self::Volume(f64::from_bits(value)),
             5 => Self::Size(value as u32, (value >> 32) as u32),
             6 => Self::Release(value as u8),
+            7 => Self::Rate(f64::from_bits(value)),
             _ => return Err(io::ErrorKind::InvalidData.into()),
         })
     }
@@ -64,7 +80,7 @@ impl Command {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Update {
     pub slot: Option<u8>,
-    /// Dimensions de l'image rendue, puis de la vidéo d'origine.
+    /// Dimensions de l'image rendue, puis de la vidéo d'origine : (0, 0) pour un son seul.
     pub size: (u32, u32),
     pub source: (u32, u32),
     pub position: f64,
@@ -117,7 +133,8 @@ impl Update {
         let sane = |(w, h): (u32, u32)| (1..=MAX_EDGE).contains(&w) && (1..=MAX_EDGE).contains(&h);
         let small = u64::from(size.0) * u64::from(size.1) <= MAX_PIXELS;
         let known = slot == u32::MAX || (slot as usize) < SLOTS;
-        if word(0) != MAGIC || !sane(size) || !sane(source) || !small || !known {
+        let sound = source == (0, 0) && slot == u32::MAX;
+        if word(0) != MAGIC || !sane(size) || !(sane(source) || sound) || !small || !known {
             return Err(broken());
         }
         Ok(Self {

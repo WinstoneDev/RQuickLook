@@ -2,6 +2,7 @@
 use crate::highlight::Language;
 use crate::lang::tr;
 use crate::selection::Generation;
+use crate::subtitles::Cue;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -16,6 +17,8 @@ pub enum Kind {
     Folder,
     /// Vidéo en cours de lecture dans le processus isolé.
     Video,
+    /// Son en cours de lecture dans le processus isolé.
+    Audio,
     /// Vignette fournie par Windows (vidéo, document Office…).
     Thumbnail,
     Binary,
@@ -46,8 +49,8 @@ pub enum Payload {
     Text(TextPayload),
     Bitmap(Bitmap),
     Listing(Listing),
-    /// Dimensions d'origine. Les images arrivent par `playback`.
-    Video((u32, u32)),
+    /// Vidéo ou son. Les images arrivent par `playback`.
+    Media(Media),
     /// Fiche informative : une phrase et des paires libellé / valeur.
     Info(Info),
 }
@@ -58,6 +61,16 @@ pub struct TextPayload {
     pub text: Arc<str>,
     pub language: Language,
     pub encoding: &'static str,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Media {
+    /// Dimensions d'origine, ou `None` pour un son seul.
+    pub size: Option<(u32, u32)>,
+    /// Sous-titres trouvés à côté de la vidéo.
+    pub cues: Arc<[Cue]>,
+    /// Pochette d'un son.
+    pub cover: Option<Bitmap>,
 }
 
 /// Pixels BGRA prémultipliés, sans remplissage de fin de ligne.
@@ -131,7 +144,8 @@ impl Payload {
                 .iter()
                 .map(|e| e.name.capacity() + size_of::<Entry>())
                 .sum(),
-            Self::Video(_) => 0,
+            // Jamais mis en cache.
+            Self::Media(_) => 0,
             Self::Info(i) => i.message.len() + i.rows.len() * 64,
         }
     }

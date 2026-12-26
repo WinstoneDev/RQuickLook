@@ -1,6 +1,6 @@
 [package]
 name = "rquicklook"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT"
@@ -28,6 +28,10 @@ version = "0.62"
 features = [
     "Data_Pdf",
     "Foundation",
+    "Foundation_Collections",
+    "Globalization",
+    "Graphics_Imaging",
+    "Media_Ocr",
     "Storage_Streams",
     "Win32_Foundation",
     "Win32_Globalization",

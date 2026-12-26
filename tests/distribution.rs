@@ -106,3 +106,36 @@ fn a_copy_managed_by_setup_is_left_alone() {
     }
     assert_eq!(std::fs::read(folder.join("RQuickLook.exe")).unwrap(), b"x");
 }
+
+/// Le Gestionnaire des tâches désactive un programme par une marque à part.
+#[test]
+fn autostart_clears_the_mark_left_by_the_task_manager() {
+    let dir = TempDir::new("demarrage");
+    let built = Path::new(env!("CARGO_BIN_EXE_rquicklook-host"));
+    let root = format!(
+        r"HKCU\Software\RQuickLook-Test\{}",
+        dir.path().file_name().unwrap().to_string_lossy()
+    );
+    let _cleanup = Key(root.clone());
+    // Sans marque, activer puis désactiver ne laisse rien.
+    assert!(host(built, dir.path(), &["--autostart", "on"])
+        .status
+        .success());
+    assert!(registry(dir.path()).contains("rquicklook-host"));
+
+    let approved = format!(r"{root}\Explorer\StartupApproved\Run");
+    let marked = Command::new("reg")
+        .args(["add", &approved, "/v", "RQuickLook", "/t", "REG_BINARY"])
+        .args(["/d", "030000000000000000000000", "/f"])
+        .output()
+        .unwrap();
+    assert!(marked.status.success());
+    assert!(host(built, dir.path(), &["--autostart", "on"])
+        .status
+        .success());
+    assert!(!registry(dir.path()).contains("0300000000"));
+    assert!(host(built, dir.path(), &["--autostart", "off"])
+        .status
+        .success());
+    assert!(!registry(dir.path()).contains("rquicklook-host"));
+}

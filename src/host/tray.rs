@@ -5,10 +5,11 @@ use rquicklook::lang::tr;
 use std::sync::OnceLock;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::PtInRect;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
-    NIM_MODIFY, NOTIFYICONDATAW,
+    Shell_NotifyIconGetRect, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP,
+    NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -111,6 +112,28 @@ pub fn notify(window: HWND, text: &str) {
     let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &d) };
 }
 
+/// Sous la souris, ou sur l'icône si le menu est demandé au clavier.
+fn menu_corner(window: HWND) -> POINT {
+    let mut at = POINT::default();
+    let icon = NOTIFYICONIDENTIFIER {
+        cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32,
+        hWnd: window,
+        uID: 1,
+        ..Default::default()
+    };
+    // SAFETY : structures locales.
+    unsafe {
+        let _ = GetCursorPos(&mut at);
+        match Shell_NotifyIconGetRect(&icon) {
+            Ok(r) if !PtInRect(&r, at).as_bool() => POINT {
+                x: (r.left + r.right) / 2,
+                y: (r.top + r.bottom) / 2,
+            },
+            _ => at,
+        }
+    }
+}
+
 /// Ouvre le menu sur clic. Bloque jusqu'au choix en pompant les messages.
 /// `auto_update` : état de la case correspondante.
 pub fn on_message(window: HWND, lparam: LPARAM, auto_update: bool) -> Option<Command> {
@@ -165,8 +188,7 @@ pub fn on_message(window: HWND, lparam: LPARAM, auto_update: bool) -> Option<Com
             let flags = if checked { MF_CHECKED } else { MF_UNCHECKED };
             let _ = AppendMenuW(menu, MF_STRING | flags, command as usize, &wide(label));
         }
-        let mut at = POINT::default();
-        let _ = GetCursorPos(&mut at);
+        let at = menu_corner(window);
         // Sans activation préalable, un clic ailleurs ne fermerait pas le menu.
         let _ = SetForegroundWindow(window);
         let flags = TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON;

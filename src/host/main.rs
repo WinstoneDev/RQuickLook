@@ -4,6 +4,8 @@
 #[cfg(windows)]
 mod accessibility;
 #[cfg(windows)]
+mod animation;
+#[cfg(windows)]
 mod clipboard;
 #[cfg(windows)]
 mod content;
@@ -75,6 +77,8 @@ fn main() {
             std::thread::park();
         },
         ["--worker", "play", ref rest @ ..] => std::process::exit(video::main(rest)),
+        ["--worker", "animate", ref rest @ ..] => std::process::exit(animation::main(rest)),
+        ["--worker", "words", page] => std::process::exit(worker::words(page)),
         ["--worker", ref rest @ ..] => std::process::exit(worker::main(rest)),
         _ => {}
     }

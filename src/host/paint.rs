@@ -45,6 +45,8 @@ pub struct Palette {
     pub muted: Color,
     pub accent: Color,
     pub hover: Color,
+    pub hovered_text: Color,
+    pub disabled: Color,
     pub selection: Color,
     pub selected_text: Color,
     tokens: [Color; 5],
@@ -60,6 +62,8 @@ impl Palette {
         muted: rgb(0x9CA6BB),
         accent: rgb(0x74D9CE),
         hover: rgb(0x2C3343),
+        hovered_text: rgb(0xE8ECF4),
+        disabled: rgb(0x525761),
         selection: rgb(0x2A5F68),
         selected_text: rgb(0xFFFFFF),
         tokens: [
@@ -79,6 +83,8 @@ impl Palette {
         muted: rgb(0x576173),
         accent: rgb(0x0A766D),
         hover: rgb(0xDFE6EA),
+        hovered_text: rgb(0x1A212E),
+        disabled: rgb(0xB1B6BC),
         selection: rgb(0xB5DEDA),
         selected_text: rgb(0x1A212E),
         tokens: [
@@ -107,7 +113,10 @@ impl Palette {
             text,
             muted: text,
             accent,
-            hover: system(COLOR_GRAYTEXT),
+            // Le couple surligné est le seul dont la lisibilité soit garantie.
+            hover: accent,
+            hovered_text: system(COLOR_HIGHLIGHTTEXT),
+            disabled: system(COLOR_GRAYTEXT),
             selection: accent,
             selected_text: system(COLOR_HIGHLIGHTTEXT),
             tokens: [text; 5],
@@ -131,6 +140,8 @@ pub enum Style {
     LargeIcon,
     /// Corps de texte avec retour à la ligne.
     Message,
+    /// Sous-titre d'une vidéo.
+    Caption,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -142,7 +153,7 @@ pub enum Align {
 
 struct Fonts {
     scale: f32,
-    formats: [IDWriteTextFormat; 7],
+    formats: [IDWriteTextFormat; 8],
     /// Largeur d'une colonne et hauteur d'une rangée à chasse fixe.
     cell: (f32, f32),
 }
@@ -258,6 +269,7 @@ impl Painter {
                 make(icons, normal, 15.0)?,
                 make(icons, normal, 44.0)?,
                 make(ui, normal, 14.0)?,
+                make(ui, DWRITE_FONT_WEIGHT_SEMI_BOLD, 21.0)?,
             ];
             formats[Style::Message as usize].SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
             for format in &formats[..3] {
@@ -566,7 +578,7 @@ impl Canvas<'_> {
         area(left.round(), top, right.round(), top + self.fonts.cell.1)
     }
 
-    /// Copie une image de vidéo, en réutilisant `image` si elle convient.
+    /// Copie une image de vidéo ou de GIF, en réutilisant `image` si elle convient.
     ///
     /// # Safety
     /// `pixels` désigne `size.0 * size.1` pixels lisibles.
@@ -575,6 +587,7 @@ impl Canvas<'_> {
         image: &mut Option<Image>,
         pixels: *const u8,
         size: (u32, u32),
+        opaque: bool,
     ) -> Result<()> {
         if let Some(old) = image.as_ref().filter(|i| i.belongs_to(self)) {
             let have = old.image.GetPixelSize();
@@ -585,7 +598,11 @@ impl Canvas<'_> {
         let properties = D2D1_BITMAP_PROPERTIES {
             pixelFormat: D2D1_PIXEL_FORMAT {
                 format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                alphaMode: if opaque {
+                    D2D1_ALPHA_MODE_IGNORE
+                } else {
+                    D2D1_ALPHA_MODE_PREMULTIPLIED
+                },
             },
             dpiX: 96.0,
             dpiY: 96.0,

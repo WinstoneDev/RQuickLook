@@ -1,4 +1,4 @@
-//! Lecteur vidéo, exécuté dans le processus isolé.
+//! Lecteur vidéo et audio, exécuté dans le processus isolé.
 //!
 //! Media Foundation décode, joue le son et tient l'horloge. Chaque image est copiée à
 //! la taille de l'écran dans la mémoire partagée. Voir `rquicklook::playback`.
@@ -108,7 +108,10 @@ impl IStream_Impl for FileStream_Impl {
 
 #[derive(Default)]
 struct Signals {
+    /// Première image prête.
     ready: AtomicBool,
+    /// Assez de données pour jouer : un son seul n'ira pas plus loin.
+    playable: AtomicBool,
     failed: AtomicBool,
     /// Position ou état modifié : prévenir l'hôte sans attendre l'image suivante.
     changed: AtomicBool,
@@ -121,6 +124,7 @@ impl IMFMediaEngineNotify_Impl for Notify_Impl {
     fn EventNotify(&self, event: u32, _: usize, _: u32) -> Result<()> {
         match MF_MEDIA_ENGINE_EVENT(event as i32) {
             MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY => self.0.ready.store(true, Ordering::Relaxed),
+            MF_MEDIA_ENGINE_EVENT_CANPLAY => self.0.playable.store(true, Ordering::Relaxed),
             MF_MEDIA_ENGINE_EVENT_ERROR => self.0.failed.store(true, Ordering::Relaxed),
             MF_MEDIA_ENGINE_EVENT_PLAYING
             | MF_MEDIA_ENGINE_EVENT_PAUSE
@@ -246,9 +250,9 @@ impl Screen {
     }
 }
 
-/// `args` : extension, mémoire partagée, tube de commandes, plus grande dimension.
+/// `args` : extension, plus grande dimension, mémoire partagée, tube de commandes.
 pub fn main(args: &[&str]) -> i32 {
-    let [extension, memory, commands, edge] = args else {
+    let [extension, edge, memory, commands] = args else {
         return 2;
     };
     let (Ok(memory), Ok(commands), Ok(edge)) = (memory.parse(), commands.parse(), edge.parse())
@@ -262,8 +266,8 @@ pub fn main(args: &[&str]) -> i32 {
     }
 }
 
-unsafe fn run(extension: &str, memory: isize, commands: isize, edge: u32) -> Result<()> {
-    CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+/// Ouvre la mémoire partagée et écoute les commandes de l'hôte.
+pub unsafe fn open_channel(memory: isize, commands: isize) -> Result<(*mut u8, Receiver<Command>)> {
     let view = MapViewOfFile(
         HANDLE(memory as *mut _),
         FILE_MAP_WRITE,
@@ -283,9 +287,14 @@ unsafe fn run(extension: &str, memory: isize, commands: isize, edge: u32) -> Res
             }
         }
     });
+    Ok((view.Value.cast(), receive))
+}
 
+unsafe fn run(extension: &str, memory: isize, commands: isize, edge: u32) -> Result<()> {
+    CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+    let (memory, receive) = open_channel(memory, commands)?;
     MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
-    let screen = Screen::new(view.Value.cast())?;
+    let screen = Screen::new(memory)?;
     let (mut token, mut manager) = (0, None);
     MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
     let manager = manager.ok_or(E_FAIL)?;
@@ -338,11 +347,13 @@ unsafe fn serve(
     let mut room = (edge, edge);
     // Une image attend d'être copiée.
     let mut pending = false;
+    let mut started = false;
     let mut source = (0, 0);
     let mut shown_at = -1;
     let mut told = Instant::now();
     loop {
         let wait = if source == (0, 0) || engine.IsPaused().as_bool() && !pending {
+            // Rien à montrer : réagir aux commandes suffit.
             15
         } else {
             4
@@ -363,6 +374,12 @@ unsafe fn serve(
                     seek = Some(to.max(0.0));
                 }
                 Command::Volume(v) => engine.SetVolume(v.clamp(0.0, 1.0))?,
+                Command::Rate(r) => {
+                    let rate = r.clamp(0.25, 4.0);
+                    // La valeur par défaut est reprise à chaque lecture.
+                    engine.SetDefaultPlaybackRate(rate)?;
+                    engine.SetPlaybackRate(rate)?;
+                }
                 Command::Size(w, h) => {
                     pending |= room != (w, h);
                     room = (w, h);
@@ -389,18 +406,22 @@ unsafe fn serve(
                 .err()
                 .unwrap_or(E_FAIL.into()));
         }
-        if source == (0, 0) {
-            if !signals.ready.load(Ordering::Relaxed) {
+        if !started {
+            if signals.ready.load(Ordering::Relaxed) && engine.HasVideo().as_bool() {
+                engine.GetNativeVideoSize(Some(&mut source.0), Some(&mut source.1))?;
+            } else if !signals.playable.load(Ordering::Relaxed) || engine.HasVideo().as_bool() {
                 continue;
-            }
-            if !engine.HasVideo().as_bool() {
+            } else if !engine.HasAudio().as_bool() {
                 return Err(MF_E_INVALIDMEDIATYPE.into());
             }
-            engine.GetNativeVideoSize(Some(&mut source.0), Some(&mut source.1))?;
+            started = true;
             pending = true;
+            signals.changed.store(true, Ordering::Relaxed);
         }
+        let sound = source == (0, 0);
+        pending &= !sound;
         // Sans image nouvelle, l'appel réussit aussi et répète la même date.
-        if let Ok(time) = engine.OnVideoStreamTick() {
+        if let Some(time) = engine.OnVideoStreamTick().ok().filter(|_| !sound) {
             pending |= time != shown_at;
             shown_at = time;
         }

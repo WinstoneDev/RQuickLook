@@ -2,12 +2,13 @@
 use crate::cache::{Cache, Key};
 use crate::highlight::Language;
 use crate::lang::tr;
+use crate::page::Word;
 use crate::preview::{
-    Bitmap, Details, Entry, Info, Kind, Listing, Payload, Preview, PreviewError, Request,
+    Bitmap, Details, Entry, Info, Kind, Listing, Media, Payload, Preview, PreviewError, Request,
     TextPayload,
 };
 use crate::sniff::{self, Format};
-use crate::{archive, config, text};
+use crate::{archive, config, subtitles, text};
 use std::fs::{File, Metadata};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -106,6 +107,8 @@ pub struct Rendered {
     pub kind: Kind,
     pub truncated: bool,
     pub payload: Payload,
+    /// Un lecteur accompagne ce résultat : il ne sert qu'une fois, donc pas de cache.
+    pub live: bool,
 }
 
 impl Rendered {
@@ -114,6 +117,7 @@ impl Rendered {
             kind,
             truncated: false,
             payload,
+            live: false,
         }
     }
 }
@@ -149,7 +153,7 @@ pub trait Decoder: Send + Sync {
     ) -> Result<Bitmap, PreviewError>;
 
     /// Prépare la lecture d'une vidéo, en pause sur sa première image, et renvoie ses
-    /// dimensions. Le lecteur reste chez l'implémentation, qui le remet à l'interface.
+    /// dimensions, ou `None` pour un son seul. Le lecteur reste chez l'implémentation, qui le remet à l'interface.
     fn play(
         &self,
         _extension: &str,
@@ -157,8 +161,24 @@ pub trait Decoder: Send + Sync {
         _request: &Request,
         _budget: &Budget,
         _cancel: &CancelToken,
-    ) -> Result<(u32, u32), PreviewError> {
+    ) -> Result<Option<(u32, u32)>, PreviewError> {
         Err(PreviewError::Corrupt(String::new()))
+    }
+
+    /// Prépare l'animation d'un GIF ; faux si l'image doit rester fixe.
+    fn animate(&self, _: &Source, _: &Request, _: &Budget, _: &CancelToken) -> bool {
+        false
+    }
+
+    /// Reconnaît les mots d'une page de document.
+    fn words(
+        &self,
+        _: &Source,
+        _: &Request,
+        _: &Budget,
+        _: &CancelToken,
+    ) -> Result<Vec<Word>, PreviewError> {
+        Ok(Vec::new())
     }
 }
 
@@ -195,7 +215,13 @@ impl PreviewProvider for ImageProvider {
         let bitmap = self
             .0
             .decode(DecodeMode::Image, source, request, budget, cancel)?;
-        Ok(Rendered::new(Kind::Image, Payload::Bitmap(bitmap)))
+        let live = source.format == Format::Gif
+            && sniff::is_animated_gif(&source.head)
+            && self.0.animate(source, request, budget, cancel);
+        Ok(Rendered {
+            live,
+            ..Rendered::new(Kind::Image, Payload::Bitmap(bitmap))
+        })
     }
 }
 
@@ -243,9 +269,8 @@ impl PreviewProvider for ZipProvider {
     ) -> Result<Rendered, PreviewError> {
         let listing = archive::list_zip(&mut source.file, budget.entries, 4 * 1024 * 1024)?;
         Ok(Rendered {
-            kind: Kind::Archive,
             truncated: listing.total > listing.entries.len() as u64,
-            payload: Payload::Listing(listing),
+            ..Rendered::new(Kind::Archive, Payload::Listing(listing))
         })
     }
 }
@@ -278,14 +303,14 @@ impl PreviewProvider for TextProvider {
             return Ok(binary(source));
         };
         let language = Language::detect(&source.path, &text);
+        let payload = Payload::Text(TextPayload {
+            text: text.into(),
+            language,
+            encoding,
+        });
         Ok(Rendered {
-            kind: Kind::Text,
             truncated,
-            payload: Payload::Text(TextPayload {
-                text: text.into(),
-                language,
-                encoding,
-            }),
+            ..Rendered::new(Kind::Text, payload)
         })
     }
 }
@@ -304,9 +329,9 @@ impl PreviewProvider for FallbackProvider {
         budget: &Budget,
         cancel: &CancelToken,
     ) -> Result<Rendered, PreviewError> {
-        if let Some(extension) = source.format.video() {
+        if let Some(extension) = source.format.media() {
             match self.0.play(extension, source, request, budget, cancel) {
-                Ok(size) => return Ok(Rendered::new(Kind::Video, Payload::Video(size))),
+                Ok(size) => return Ok(self.media(size, source, request, budget, cancel)),
                 Err(PreviewError::Cancelled) => return Err(PreviewError::Cancelled),
                 // Codec absent : une vignette vaut mieux qu'une erreur.
                 Err(_) => {}
@@ -326,6 +351,51 @@ impl PreviewProvider for FallbackProvider {
         }
         Ok(binary(source))
     }
+}
+
+impl FallbackProvider {
+    /// Ce qui entoure un lecteur prêt : sous-titres ou pochette, s'il y en a.
+    fn media(
+        &self,
+        size: Option<(u32, u32)>,
+        source: &Source,
+        request: &Request,
+        budget: &Budget,
+        cancel: &CancelToken,
+    ) -> Rendered {
+        let (kind, cues, cover) = if size.is_some() {
+            (Kind::Video, read_subtitles(&source.path), None)
+        } else {
+            let mode = DecodeMode::Thumbnail;
+            let cover = self.0.decode(mode, source, request, budget, cancel);
+            (Kind::Audio, Vec::new(), cover.ok())
+        };
+        let cues = cues.into();
+        Rendered {
+            live: true,
+            ..Rendered::new(kind, Payload::Media(Media { size, cues, cover }))
+        }
+    }
+}
+
+/// Premier fichier voisin utilisable. Aucun téléchargement : il n'a pas été demandé.
+fn read_subtitles(video: &Path) -> Vec<subtitles::Cue> {
+    for path in subtitles::beside(video, tr("fr", "en")) {
+        let usable = std::fs::metadata(&path).is_ok_and(|m| {
+            m.is_file() && m.len() <= subtitles::MAX_BYTES && !needs_download(attributes(&m))
+        });
+        if !usable {
+            continue;
+        }
+        let text = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| text::decode(&bytes, false));
+        let cues = text.map_or(Vec::new(), |(text, _)| subtitles::parse(&text));
+        if !cues.is_empty() {
+            return cues;
+        }
+    }
+    Vec::new()
 }
 
 fn binary(source: &Source) -> Rendered {
@@ -372,6 +442,7 @@ fn attributes(_: &Metadata) -> u32 {
 /// Point d'entrée : choisit un fournisseur, applique règles, budget et cache.
 pub struct Engine {
     providers: Vec<Box<dyn PreviewProvider>>,
+    decoder: Arc<dyn Decoder>,
     budget: Budget,
     excluded: Mutex<Vec<PathBuf>>,
     cache: Mutex<Cache>,
@@ -385,8 +456,9 @@ impl Engine {
                 Box::new(PdfProvider(decoder.clone())),
                 Box::new(ZipProvider),
                 Box::new(TextProvider),
-                Box::new(FallbackProvider(decoder)),
+                Box::new(FallbackProvider(decoder.clone())),
             ],
+            decoder,
             budget,
             excluded: Mutex::default(),
             cache: Mutex::new(Cache::new(cache_bytes)),
@@ -435,6 +507,19 @@ impl Engine {
         })
     }
 
+    /// Mots de la page affichée, pour la sélection. Vide si le format n'en offre pas.
+    pub fn words(
+        &self,
+        request: &Request,
+        cancel: &CancelToken,
+    ) -> Result<Vec<Word>, PreviewError> {
+        let source = Source::open(&request.path)?;
+        if source.format != Format::Pdf || source.size > self.budget.document_bytes {
+            return Ok(Vec::new());
+        }
+        self.decoder.words(&source, request, &self.budget, cancel)
+    }
+
     fn render(
         &self,
         request: &Request,
@@ -475,8 +560,7 @@ impl Engine {
                 )
             })?;
         let rendered = provider.render(&mut source, request, &self.budget, cancel)?;
-        // Un lecteur ne sert qu'une fois.
-        if let Some(key) = key.filter(|_| rendered.kind != Kind::Video) {
+        if let Some(key) = key.filter(|_| !rendered.live) {
             self.cache().insert(key, rendered.clone());
         }
         Ok(rendered)
@@ -513,9 +597,8 @@ impl Engine {
         entries.truncate(self.budget.entries);
         entries.shrink_to_fit();
         Ok(Rendered {
-            kind: Kind::Folder,
             truncated,
-            payload: Payload::Listing(Listing { entries, total }),
+            ..Rendered::new(Kind::Folder, Payload::Listing(Listing { entries, total }))
         })
     }
 }

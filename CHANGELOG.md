@@ -2,6 +2,24 @@
 
 Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/). Versions selon [SemVer](https://semver.org/lang/fr/).
 
+## [0.7.0] - 2026-12-26
+
+### Ajouté
+
+- Lecture des sons : MP3, AAC, M4A, FLAC, WAV, et OGG selon les codecs de Windows. La pochette s’affiche s’il y en a une.
+- Volume réglable, vitesse de 0,5 à 2 fois, et sous-titres SRT ou VTT placés à côté de la vidéo.
+- Animation des GIF. Entrée la suspend. Le réglage « Effets d’animation » de Windows est respecté.
+- Sélection et copie du texte des PDF, y compris numérisés, grâce à la reconnaissance de texte de Windows.
+- Sélection au clavier dans les textes : Maj + flèches, Origine, Fin et Page, avec Ctrl pour aller par mot ou jusqu’au bout.
+- Aperçu dans les boîtes « Ouvrir » et « Enregistrer sous » des applications.
+
+### Corrigé
+
+- Lecteurs d’écran : les boutons, les curseurs et le texte ligne à ligne sont exposés. Seul un bloc unique l’était.
+- Contraste élevé : le bouton survolé et les boutons inactifs prennent les couleurs prévues par Windows.
+- Démarrage automatique : une désactivation depuis le Gestionnaire des tâches est reconnue, et levée quand on réactive l’option.
+- Le menu ouvert au clavier apparaît près de l’icône de la zone de notification.
+
 ## [0.6.0] - 2026-12-26
 
 ### Ajouté
@@ -62,6 +80,7 @@ Première version publique.
 
 - La démonstration web ne retient plus Espace sur les boutons et les champs.
 
+[0.7.0]: https://github.com/WinstoneDev/RQuickLook/releases/tag/v0.7.0
 [0.6.0]: https://github.com/WinstoneDev/RQuickLook/releases/tag/v0.6.0
 [0.5.0]: https://github.com/WinstoneDev/RQuickLook/releases/tag/v0.5.0
 [0.4.0]: https://github.com/WinstoneDev/RQuickLook/releases/tag/v0.4.0

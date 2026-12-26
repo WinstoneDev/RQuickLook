@@ -83,8 +83,10 @@ pub struct Config {
     pub language: Language,
     pub theme: Theme,
     pub wrap: bool,
-    /// Son des vidéos.
+    /// Son des vidéos et des fichiers audio.
     pub sound: bool,
+    /// De 0 à 100.
+    pub volume: u32,
     pub updates: Updates,
     pub cache_mb: u32,
     pub excluded: Vec<PathBuf>,
@@ -100,6 +102,7 @@ impl Default for Config {
             theme: Theme::Auto,
             wrap: true,
             sound: true,
+            volume: 100,
             updates: Updates::Auto,
             cache_mb: 32,
             excluded: Vec::new(),
@@ -166,6 +169,13 @@ impl Config {
                     }
                     Err(_) => false,
                 },
+                "volume" => match value.parse::<u32>() {
+                    Ok(v) if v <= 100 => {
+                        config.volume = v;
+                        true
+                    }
+                    _ => false,
+                },
                 "updates" => {
                     let known = [Updates::Auto, Updates::Notify, Updates::Off];
                     let found = known.into_iter().find(|u| u.name() == value);
@@ -220,6 +230,7 @@ impl Config {
         let _ = writeln!(out, "theme = {}", self.theme.name());
         let _ = writeln!(out, "wrap = {}", self.wrap);
         let _ = writeln!(out, "sound = {}", self.sound);
+        let _ = writeln!(out, "volume = {}", self.volume);
         let _ = writeln!(out, "updates = {}", self.updates.name());
         let _ = writeln!(out, "cache_mb = {}", self.cache_mb);
         for path in &self.excluded {

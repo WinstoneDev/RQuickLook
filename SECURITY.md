@@ -9,8 +9,8 @@ Aucun audit externe n’a été réalisé. Signaler une faille en privé par [ce
 Les fichiers sont compilés par GitHub Actions depuis l’étiquette publiée.
 
 ~~~powershell
-Get-FileHash .\RQuickLook-0.6.0-setup-x64.exe   # comparer à SHA256SUMS.txt
-gh attestation verify .\RQuickLook-0.6.0-setup-x64.exe --repo WinstoneDev/RQuickLook
+Get-FileHash .\RQuickLook-0.7.0-setup-x64.exe   # comparer à SHA256SUMS.txt
+gh attestation verify .\RQuickLook-0.7.0-setup-x64.exe --repo WinstoneDev/RQuickLook
 ~~~
 
 ## Ce qui est en place
@@ -20,7 +20,8 @@ gh attestation verify .\RQuickLook-0.6.0-setup-x64.exe --repo WinstoneDev/RQuick
 - Pour les images et les PDF, ce processus vit dans un AppContainer sans capacité : ni fichiers de l’utilisateur, ni réseau.
 - L’hôte traite la réponse de ce processus comme hostile et borne les tailles avant d’allouer.
 - `rquicklook-host --self-test` vérifie ces restrictions sur la machine.
-- Les vidéos sont lues dans le même conteneur, avec deux poignées de plus (mémoire d’images et commandes) et 2 Gio au plus. Ce processus vit le temps de l’aperçu.
+- La reconnaissance du texte des PDF se fait dans ce même conteneur, sans réseau.
+- Les vidéos, les sons et les GIF animés sont lus dans le même conteneur, avec deux poignées de plus (mémoire d’images et commandes) et 2 Gio au plus. Ce processus vit le temps de l’aperçu.
 - Mises à jour : seul `github.com` est contacté, en HTTPS, sans cookie ni donnée sur l’utilisateur. L’installateur n’est lancé que si son empreinte SHA-256 est celle publiée avec la version. `updates = off` supprime toute connexion.
 - Aucun autre accès réseau, aucune ouverture du fichier par son application, aucun moteur HTML.
 - Les caractères qui inversent le sens de lecture sont neutralisés dans les noms et les textes.

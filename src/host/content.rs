@@ -3,10 +3,12 @@ use crate::paint::{area, Align, Area, Canvas, Color, Image, Painter, Style};
 use crate::player::Player;
 use rquicklook::lang::tr;
 use rquicklook::layout::{columns, human_size, TextLayout, Viewport};
-use rquicklook::marking::{Mark, Unit};
-use rquicklook::playback::Command;
-use rquicklook::preview::{Bitmap, Info, Kind, Listing, Payload, Preview, TextPayload};
+use rquicklook::marking::{step, Mark, Step, Unit};
+use rquicklook::page::{PageText, Placed, Word};
+use rquicklook::playback::{Command, NORMAL_RATE, RATES};
+use rquicklook::preview::{Bitmap, Info, Kind, Listing, Media, Payload, Preview, TextPayload};
 use rquicklook::search::{Search, MAX_QUERY};
+use rquicklook::subtitles;
 use windows::core::Result;
 
 /// Marges intérieures, en unités indépendantes de l'écran.
@@ -22,7 +24,7 @@ pub enum Content {
     Failed(String),
     Text(TextView),
     Bitmap(BitmapView),
-    Video(Box<VideoView>),
+    Media(Box<MediaView>),
     Listing(ListView),
     Info(InfoView),
 }
@@ -37,6 +39,8 @@ pub struct TextView {
     scroll: f32,
     shift: f32,
     mark: Option<Mark>,
+    /// Colonne visée par Maj + haut ou bas, conservée à travers les rangées courtes.
+    column: Option<usize>,
     /// Recherche ouverte.
     pub search: Option<Search>,
     /// La requête vient de la sélection : la prochaine frappe la remplace.
@@ -55,10 +59,20 @@ pub struct BitmapView {
     enlarge: bool,
     /// Dimension déjà demandée, pour ne pas la redemander en boucle.
     requested: u32,
+    /// GIF animé : ses images remplacent le bitmap.
+    animation: Option<Player>,
+    fresh: bool,
+    /// Mots de la page, une fois reconnus.
+    pub words: Option<PageText>,
 }
 
-pub struct VideoView {
+/// Vidéo ou son en cours de lecture.
+pub struct MediaView {
     pub player: Player,
+    pub media: Media,
+    /// Place dans `RATES`.
+    pub rate: usize,
+    cover: Option<Image>,
     image: Option<Image>,
     /// Une image reçue n'est pas encore copiée vers Direct2D.
     fresh: bool,
@@ -98,6 +112,7 @@ impl Content {
                 scroll: 0.0,
                 shift: 0.0,
                 mark: None,
+                column: None,
                 search: None,
                 replace_query: false,
                 page: (0.0, 0.0),
@@ -109,13 +124,16 @@ impl Content {
                 image: None,
                 enlarge: preview.kind == Kind::Pdf,
                 requested: 0,
+                animation: None,
+                fresh: false,
+                words: None,
             }),
             Payload::Listing(l) => Self::Listing(ListView {
                 listing: l.clone(),
                 scroll: 0.0,
             }),
             // L'appelant crée la vue avec son lecteur ; sans lui, il n'y a rien à montrer.
-            Payload::Video(_) => Self::Empty,
+            Payload::Media(_) => Self::Empty,
             Payload::Info(i) => {
                 let mut info = i.clone();
                 info.rows.extend(rows);
@@ -133,7 +151,9 @@ impl Content {
         if let (Self::Bitmap(new), Self::Bitmap(old)) = (self, previous) {
             new.viewport = old.viewport;
             new.requested = old.requested;
-            if !same_page {
+            if same_page {
+                new.words = old.words.clone();
+            } else {
                 new.viewport.pan = (0.0, 0.0);
             }
         }
@@ -146,9 +166,14 @@ impl Content {
                 let source = (b.bitmap.source.0 as f32, b.bitmap.source.1 as f32);
                 b.viewport.displayed(source, most, b.enlarge)
             }
-            Self::Video(v) => {
-                let source = v.player.state().source;
-                Viewport::default().displayed((source.0 as f32, source.1 as f32), most, false)
+            Self::Media(m) => {
+                let cover = m.media.cover.as_ref().map(|c| c.source);
+                match m.media.size.or(cover) {
+                    Some((w, h)) => {
+                        Viewport::default().displayed((w as f32, h as f32), most, false)
+                    }
+                    None => (560.0 * scale, 200.0 * scale),
+                }
             }
             Self::Text(t) => {
                 // Estimation après retour à la ligne, sans mettre tout le texte en page.
@@ -172,7 +197,8 @@ impl Content {
         }
     }
 
-    pub fn draw(&mut self, c: &Canvas, view: Area, wrap: bool) -> Result<()> {
+    /// `captions` : montrer les sous-titres.
+    pub fn draw(&mut self, c: &Canvas, view: Area, wrap: bool, captions: bool) -> Result<()> {
         match self {
             Self::Empty => Ok(()),
             Self::Loading => {
@@ -191,7 +217,7 @@ impl Content {
             }
             Self::Text(t) => t.draw(c, view, wrap),
             Self::Bitmap(b) => b.draw(c, view),
-            Self::Video(v) => v.draw(c, view),
+            Self::Media(m) => m.draw(c, view, captions),
             Self::Listing(l) => l.draw(c, view),
             Self::Info(i) => {
                 i.draw(c, view);
@@ -291,6 +317,7 @@ pub fn glyph(kind: Kind) -> &'static str {
         Kind::Archive => "\u{F012}",
         Kind::Folder => "\u{E8B7}",
         Kind::Thumbnail | Kind::Video => "\u{E714}",
+        Kind::Audio => "\u{E8D6}",
         Kind::Binary => "\u{E7C3}",
         Kind::Cloud => "\u{E753}",
         Kind::TooLarge => "\u{E8B9}",
@@ -333,6 +360,7 @@ impl TextView {
     pub fn begin_mark(&mut self, painter: &mut Painter, at: (f32, f32), scale: f32, unit: Unit) {
         if let Some(position) = self.position(painter, at.0, at.1, scale) {
             self.mark = Some(Mark::new(&self.payload.text, position, unit));
+            self.column = None;
         }
     }
 
@@ -346,10 +374,97 @@ impl TextView {
         }
     }
 
+    /// Maj + flèche horizontale, Origine ou Fin.
+    pub fn step_mark(&mut self, by: Step, forward: bool) {
+        let from = self.caret();
+        self.column = None;
+        self.move_caret(step(&self.payload.text, from, by, forward));
+    }
+
+    /// Maj + flèche verticale ou page : garde la colonne de départ.
+    pub fn move_mark_rows(&mut self, rows: isize) {
+        let from = self.caret();
+        let last = self.layout.rows.len().saturating_sub(1);
+        let at = self.row_of(from);
+        let Some(row) = self.layout.rows.get(at) else {
+            return;
+        };
+        let here = self.width(row.start as usize, from, 0);
+        let column = *self.column.get_or_insert(here);
+        let to = match at.checked_add_signed(rows) {
+            None if at == 0 => 0,
+            None => self.at_column(0, column),
+            Some(to) if to > last && at == last => self.payload.text.len(),
+            Some(to) => self.at_column(to.min(last), column),
+        };
+        self.move_caret(to);
+    }
+
+    /// Extrémité mobile de la sélection, ou début de la première rangée visible.
+    fn caret(&self) -> usize {
+        let top = self.layout.rows.get(self.scroll.ceil() as usize);
+        match &self.mark {
+            Some(mark) => mark.caret(),
+            None => top.map_or(0, |r| r.start as usize),
+        }
+    }
+
+    fn move_caret(&mut self, to: usize) {
+        let from = self.caret();
+        let text = &self.payload.text;
+        self.mark
+            .get_or_insert_with(|| Mark::new(text, from, Unit::Char))
+            .move_caret(text, to);
+        let row = self.row_of(to);
+        let at = row as f32;
+        let full = (self.page.0.floor() - 1.0).max(0.0);
+        self.scroll = self.scroll.clamp((at - full).max(0.0), at);
+        if let Some(row) = self.layout.rows.get(row) {
+            self.show_columns(self.width(row.start as usize, to, 0), 1);
+        }
+    }
+
+    fn row_of(&self, at: usize) -> usize {
+        self.layout
+            .rows
+            .partition_point(|r| r.start as usize <= at)
+            .saturating_sub(1)
+    }
+
+    /// Colonne atteinte en écrivant `from..to` à partir de `start`.
+    fn width(&self, from: usize, to: usize, start: usize) -> usize {
+        let text = &self.payload.text[from..to.max(from)];
+        text.chars().fold(start, |at, c| at + columns(c, at))
+    }
+
+    fn at_column(&self, row: usize, column: usize) -> usize {
+        let row = self.layout.rows[row];
+        let mut width = 0;
+        let start = row.start as usize;
+        for (i, c) in self.payload.text[start..row.end as usize].char_indices() {
+            width += columns(c, width);
+            if width > column {
+                return start + i;
+            }
+        }
+        row.end as usize
+    }
+
+    /// Fait défiler de côté si ces colonnes sont hors de vue.
+    fn show_columns(&mut self, left: usize, width: usize) {
+        let wide = self.page.1;
+        if (left as f32) < self.shift || (left + width) as f32 > self.shift + wide {
+            self.shift = (left as f32 - wide / 3.0).max(0.0);
+        }
+    }
+
+    pub fn marked(&self) -> &str {
+        &self.payload.text[self.mark.as_ref().map(Mark::range).unwrap_or_default()]
+    }
+
     /// Ouvre la recherche, avec la sélection comme requête si elle tient sur une ligne.
     pub fn open_search(&mut self) {
-        let range = self.mark.as_ref().map(Mark::range).unwrap_or_default();
-        let picked = &self.payload.text[range];
+        let picked = self.marked();
         let usable = !picked.contains('\n') && picked.chars().count() <= MAX_QUERY;
         let query = if usable { picked } else { "" }.to_string();
         self.search = Some(Search::default());
@@ -384,12 +499,9 @@ impl TextView {
         let hit = self.search.as_ref().and_then(Search::current);
         self.mark = hit.clone().map(Mark::exactly);
         let Some(hit) = hit else { return };
-        let row = self
-            .layout
-            .rows
-            .partition_point(|r| r.start as usize <= hit.start)
-            .saturating_sub(1);
-        let (rows, wide) = self.page;
+        self.column = None;
+        let row = self.row_of(hit.start);
+        let rows = self.page.0;
         // Les premières rangées passent sous la barre de recherche.
         let hidden = 3.0_f32.min(self.scroll);
         let at = row as f32;
@@ -397,20 +509,15 @@ impl TextView {
             self.scroll = (at - rows / 3.0).max(0.0);
         }
         if let Some(row) = self.layout.rows.get(row) {
-            let width = |from: usize, to: usize, start: usize| {
-                let text = &self.payload.text[from..to];
-                text.chars().fold(start, |at, c| at + columns(c, at))
-            };
-            let left = width(row.start as usize, hit.start, 0);
-            let right = width(hit.start, hit.end.min(row.end as usize), left);
-            if (left as f32) < self.shift || right as f32 > self.shift + wide {
-                self.shift = (left as f32 - wide / 3.0).max(0.0);
-            }
+            let left = self.width(row.start as usize, hit.start, 0);
+            let right = self.width(hit.start, hit.end.min(row.end as usize), left);
+            self.show_columns(left, right - left);
         }
     }
 
     pub fn mark_all(&mut self) {
         self.mark = Some(Mark::all(&self.payload.text));
+        self.column = None;
     }
 
     /// Texte sélectionné, ou tout l'extrait affiché.
@@ -512,6 +619,9 @@ impl BitmapView {
     /// Dimension à redemander si l'affichage dépasse nettement les pixels disponibles.
     pub fn refinement(&mut self, view: Area) -> Option<u32> {
         const CAP: f32 = 6000.0;
+        if self.animation.is_some() {
+            return None;
+        }
         let (w, h) = self.displayed(view);
         let have = self.bitmap.width.max(self.bitmap.height);
         let most = if self.enlarge {
@@ -543,30 +653,120 @@ impl BitmapView {
         self.viewport.clamp(displayed, Self::view_size(view));
     }
 
+    /// Confie l'affichage au lecteur d'un GIF.
+    pub fn animate(&mut self, player: Player) {
+        let source = player.state().source;
+        self.bitmap.source = source;
+        self.animation = Some(player);
+        self.refresh();
+    }
+
+    /// Relève l'image suivante ; un lecteur arrêté laisse la dernière à l'écran.
+    pub fn refresh(&mut self) {
+        if let Some(player) = &mut self.animation {
+            self.fresh |= player.refresh();
+        }
+    }
+
+    /// Suspend ou reprend l'animation ; renvoie vrai si elle reprend.
+    pub fn toggle(&mut self, paused: &mut bool) -> Option<bool> {
+        let player = self.animation.as_ref()?;
+        *paused = !*paused;
+        player.send(if *paused {
+            Command::Pause
+        } else {
+            Command::Play
+        });
+        Some(!*paused)
+    }
+
+    fn placed(&self, view: Area) -> Placed {
+        Placed {
+            center: (
+                (view.left + view.right) / 2.0 + self.viewport.pan.0,
+                (view.top + view.bottom) / 2.0 + self.viewport.pan.1,
+            ),
+            size: self.displayed(view),
+            quarter_turns: self.viewport.quarter_turns,
+        }
+    }
+
+    pub fn over_word(&self, view: Area, x: f32, y: f32) -> bool {
+        let at = self.placed(view).to_page(x, y);
+        self.words.as_ref().is_some_and(|w| w.at(at).is_some())
+    }
+
+    /// Commence une sélection sous la souris ; faux s'il n'y a pas de mot.
+    pub fn begin_words(&mut self, view: Area, x: f32, y: f32) -> bool {
+        let at = self.placed(view).to_page(x, y);
+        self.words.as_mut().is_some_and(|w| w.begin(at))
+    }
+
+    pub fn extend_words(&mut self, view: Area, x: f32, y: f32) {
+        let at = self.placed(view).to_page(x, y);
+        if let Some(words) = &mut self.words {
+            words.extend(at);
+        }
+    }
+
+    fn draw_words(&self, c: &Canvas, view: Area) {
+        let Some(text) = &self.words else { return };
+        let placed = self.placed(view);
+        let color = Color {
+            a: 0.35,
+            ..c.palette.accent
+        };
+        let picked = &text.words[text.picked()];
+        // Une bande par ligne : les espaces entre les mots choisis en font partie.
+        for line in picked.chunk_by(|a, b| a.line == b.line) {
+            let edge = |f: fn(f32, f32) -> f32, of: fn(&Word) -> f32| {
+                line.iter().map(of).reduce(f).unwrap_or(0.0)
+            };
+            let band = Word {
+                left: edge(f32::min, |w| w.left),
+                top: edge(f32::min, |w| w.top),
+                right: edge(f32::max, |w| w.right),
+                bottom: edge(f32::max, |w| w.bottom),
+                line: 0,
+                text: String::new(),
+            };
+            let (left, top, right, bottom) = placed.to_screen(&band);
+            c.fill(area(left, top, right, bottom), color);
+        }
+    }
+
     fn draw(&mut self, c: &Canvas, view: Area) -> Result<()> {
         self.settle(view);
+        let lost = !self.image.as_ref().is_some_and(|i| i.belongs_to(c));
+        if let Some(player) = self.animation.as_ref().filter(|_| self.fresh || lost) {
+            if let Some((pixels, size)) = player.frame() {
+                // SAFETY : `frame` garantit la taille ; le lecteur vit pendant l'appel.
+                unsafe { c.video(&mut self.image, pixels, size, false)? };
+                self.fresh = false;
+            }
+        }
         if !self.image.as_ref().is_some_and(|i| i.belongs_to(c)) {
             self.image = Some(c.bitmap(&self.bitmap)?);
         }
         let Some(image) = &self.image else {
             return Ok(());
         };
-        let center = (
-            (view.left + view.right) / 2.0 + self.viewport.pan.0,
-            (view.top + view.bottom) / 2.0 + self.viewport.pan.1,
-        );
-        let size = self.displayed(view);
+        let at = self.placed(view);
         c.clip(view, || {
-            c.image(image, center, size, self.viewport.quarter_turns);
+            c.image(image, at.center, at.size, at.quarter_turns);
+            self.draw_words(c, view);
             Ok(())
         })
     }
 }
 
-impl VideoView {
-    pub fn new(player: Player) -> Self {
+impl MediaView {
+    pub fn new(player: Player, media: Media) -> Self {
         Self {
             player,
+            media,
+            rate: NORMAL_RATE,
+            cover: None,
             image: None,
             fresh: false,
             room: (0, 0),
@@ -594,7 +794,47 @@ impl VideoView {
         self.player.send(Command::Seek(to));
     }
 
-    fn draw(&mut self, c: &Canvas, view: Area) -> Result<()> {
+    /// Vitesse suivante ou précédente ; `wrap` : repartir du début après la dernière.
+    pub fn change_rate(&mut self, faster: bool, wrap: bool) {
+        let last = RATES.len() - 1;
+        self.rate = match (faster, self.rate) {
+            (true, r) if r == last && wrap => 0,
+            (true, r) => (r + 1).min(last),
+            (false, r) => r.saturating_sub(1),
+        };
+        self.player.send(Command::Rate(RATES[self.rate]));
+    }
+
+    fn draw_sound(&mut self, c: &Canvas, view: Area) -> Result<()> {
+        let Some(bitmap) = &self.media.cover else {
+            c.text(
+                glyph(Kind::Audio),
+                view,
+                Style::LargeIcon,
+                Align::Center,
+                c.palette.accent,
+            );
+            return Ok(());
+        };
+        if !self.cover.as_ref().is_some_and(|i| i.belongs_to(c)) {
+            self.cover = Some(c.bitmap(bitmap)?);
+        }
+        if let Some(cover) = &self.cover {
+            let source = (bitmap.source.0 as f32, bitmap.source.1 as f32);
+            let size = Viewport::default().displayed(source, BitmapView::view_size(view), false);
+            let center = (
+                (view.left + view.right) / 2.0,
+                (view.top + view.bottom) / 2.0,
+            );
+            c.image(cover, center, size, 0);
+        }
+        Ok(())
+    }
+
+    fn draw(&mut self, c: &Canvas, view: Area, captions: bool) -> Result<()> {
+        if self.media.size.is_none() {
+            return self.draw_sound(c, view);
+        }
         c.fill(
             view,
             Color {
@@ -618,7 +858,7 @@ impl VideoView {
         if self.fresh || lost {
             if let Some((pixels, size)) = self.player.frame() {
                 // SAFETY : `frame` garantit la taille ; le lecteur vit pendant l'appel.
-                unsafe { c.video(&mut self.image, pixels, size)? };
+                unsafe { c.video(&mut self.image, pixels, size, true)? };
                 self.fresh = false;
             }
         }
@@ -629,7 +869,51 @@ impl VideoView {
             );
             c.image(image, center, size, 0);
         }
+        if captions {
+            if let Some(text) = subtitles::at(&self.media.cues, self.position()) {
+                draw_caption(c, view, &text);
+            }
+        }
         Ok(())
+    }
+}
+
+/// Sous-titre en bas de la vidéo : blanc sur fond sombre, lisible sur toute image.
+fn draw_caption(c: &Canvas, view: Area, text: &str) {
+    let s = c.scale;
+    let shade = |v: f32, a: f32| Color {
+        r: v,
+        g: v,
+        b: v,
+        a,
+    };
+    let room = (view.right - view.left - 48.0 * s).max(40.0 * s);
+    let mut lines: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let mut current = String::new();
+        for word in line.split_whitespace() {
+            let longer = if current.is_empty() {
+                word.to_string()
+            } else {
+                format!("{current} {word}")
+            };
+            if !current.is_empty() && c.measure(&longer, Style::Caption) > room {
+                lines.push(std::mem::replace(&mut current, word.into()));
+            } else {
+                current = longer;
+            }
+        }
+        lines.push(current);
+    }
+    let height = 32.0 * s;
+    let middle = (view.left + view.right) / 2.0;
+    let mut top = view.bottom - 18.0 * s - lines.len() as f32 * height;
+    for line in &lines {
+        let half = c.measure(line, Style::Caption).min(room) / 2.0 + 10.0 * s;
+        let band = area(middle - half, top, middle + half, top + height);
+        c.fill(band, shade(0.0, 0.7));
+        c.text(line, band, Style::Caption, Align::Center, shade(1.0, 1.0));
+        top += height;
     }
 }
 

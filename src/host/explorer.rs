@@ -1,7 +1,9 @@
-//! Lecture de la sélection de l'Explorateur et du bureau par les interfaces Shell.
+//! Lecture de la sélection de l'Explorateur, du bureau et des boîtes « Ouvrir ».
+//! Les deux premiers passent par les interfaces Shell, les boîtes par UI Automation.
 //!
 //! Tout se passe sur un thread COM dédié : un Explorateur bloqué ne fige ni le
 //! clavier ni la fenêtre. Le presse-papiers n'est jamais utilisé.
+use rquicklook::dialog;
 use rquicklook::keys::Surface;
 use rquicklook::selection::{
     Generation, Monitor, Rect, Selection, SelectionError, SelectionSource, WindowId,
@@ -9,29 +11,38 @@ use rquicklook::selection::{
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
-use windows::core::{w, Interface, Result, PCWSTR};
-use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::core::{w, Interface, Result, BOOL, PCWSTR};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     ClientToScreen, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, HMONITOR, MONITORINFO,
     MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, IServiceProvider, CLSCTX_ALL};
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation, IUIAutomation, TreeScope_Descendants, UIA_SelectionItemIsSelectedPropertyId,
+};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Shell::{
-    IFolderView, IShellBrowser, IShellItemArray, IShellView, IShellWindows, IWebBrowserApp,
-    SID_STopLevelBrowser, ShellWindows, CSIDL_DESKTOP, SIGDN_FILESYSPATH, SVGIO_SELECTION,
+    FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music, FOLDERID_Pictures,
+    FOLDERID_Videos, IFolderView, IShellBrowser, IShellItem, IShellItemArray, IShellView,
+    IShellWindows, IWebBrowserApp, SHGetKnownFolderItem, SID_STopLevelBrowser, ShellWindows,
+    CSIDL_DESKTOP, KF_FLAG_DEFAULT, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY, SVGIO_SELECTION,
     SVSI_ENSUREVISIBLE, SVSI_FOCUSED, SVSI_SELECT, SWC_DESKTOP, SWFO_NEEDDISPATCH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId,
-    GUITHREADINFO, GUI_INMENUMODE, GUI_INMOVESIZE, GUI_POPUPMENUMODE,
+    EnumChildWindows, FindWindowExW, GetClassNameW, GetDlgCtrlID, GetForegroundWindow,
+    GetGUIThreadInfo, GetParent, GetWindowThreadProcessId, SendMessageTimeoutW, GUITHREADINFO,
+    GUI_INMENUMODE, GUI_INMOVESIZE, GUI_POPUPMENUMODE, SMTO_ABORTIFHUNG, WM_GETTEXT,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Host {
     Folder,
     Desktop,
+    /// « Ouvrir » ou « Enregistrer sous » d'une application.
+    Dialog,
 }
 
 /// Compare la classe d'une fenêtre sans allocation : appelé à chaque touche utile.
@@ -49,12 +60,24 @@ fn host_of(window: HWND) -> Option<Host> {
         Some(Host::Folder)
     } else if class_is(window, &["Progman", "WorkerW"]) {
         Some(Host::Desktop)
+    } else if class_is(window, &["#32770"]) && file_dialog(window) {
+        Some(Host::Dialog)
     } else {
         None
     }
 }
 
-/// Vrai pour une fenêtre de dossier ou le bureau.
+fn child(parent: HWND, class: PCWSTR) -> Option<HWND> {
+    // SAFETY : recherche d'une fenêtre enfant par sa classe.
+    unsafe { FindWindowExW(Some(parent), None, class, PCWSTR::null()) }.ok()
+}
+
+/// Les boîtes de dialogue ordinaires ont la même classe : seules celles-ci ont cette vue.
+fn file_dialog(window: HWND) -> bool {
+    child(window, w!("DUIViewWndClassName")).is_some()
+}
+
+/// Vrai pour une fenêtre de dossier, le bureau ou une boîte « Ouvrir ».
 pub fn is_explorer(window: HWND) -> bool {
     host_of(window).is_some()
 }
@@ -70,9 +93,9 @@ pub fn surface(preview: HWND) -> Surface {
         if window == preview {
             return Surface::Preview;
         }
-        if host_of(window).is_none() {
+        let Some(host) = host_of(window) else {
             return Surface::Other;
-        }
+        };
         let mut info = GUITHREADINFO {
             cbSize: size_of::<GUITHREADINFO>() as u32,
             ..Default::default()
@@ -89,7 +112,11 @@ pub fn surface(preview: HWND) -> Surface {
         if !info.hwndCaret.is_invalid() || class_is(info.hwndFocus, &["Edit", "RichEditD2DPT"]) {
             return Surface::TextField;
         }
-        if class_is(info.hwndFocus, &["DirectUIHWND", "SysListView32"]) {
+        let list = class_is(info.hwndFocus, &["DirectUIHWND", "SysListView32"]);
+        // Dans une boîte, d'autres zones ont la même classe que la liste.
+        let listed = host != Host::Dialog
+            || GetParent(info.hwndFocus).is_ok_and(|p| class_is(p, &["SHELLDLL_DefView"]));
+        if list && listed {
             return Surface::FileList;
         }
         Surface::Other
@@ -148,11 +175,20 @@ impl SelectionSource for ExplorerSource {
         let view = match host {
             Host::Folder => folder_view(window).map_err(lost)?,
             Host::Desktop => desktop_view().map_err(lost)?,
+            Host::Dialog => {
+                return Ok(Selection {
+                    generation,
+                    path: dialog_path(window)?,
+                    editable,
+                    monitor: monitor_of(window),
+                    window: WindowId(window.0 as isize),
+                })
+            }
         }
         .ok_or(SelectionError::NotFileSystem)?;
         let path = selected_path(&view, opening && !editable)?;
         let monitor = match host {
-            Host::Folder => None,
+            Host::Folder | Host::Dialog => None,
             // La fenêtre du bureau couvre tous les écrans : suivre l'icône.
             Host::Desktop => icon_monitor(&view).ok(),
         };
@@ -266,6 +302,148 @@ fn selected_path(
         CoTaskMemFree(Some(name.0.cast()));
         Ok(path)
     }
+}
+
+/// Première fenêtre de cette classe, à n'importe quelle profondeur.
+fn descendant(parent: HWND, class: &str, id: Option<i32>) -> Option<HWND> {
+    struct Search<'a> {
+        class: &'a str,
+        id: Option<i32>,
+        found: Option<HWND>,
+    }
+    unsafe extern "system" fn visit(window: HWND, search: LPARAM) -> BOOL {
+        // SAFETY : adresse de la structure locale ci-dessous, le temps de l'énumération.
+        let search = unsafe { &mut *(search.0 as *mut Search) };
+        let right_id = || unsafe { search.id.is_none_or(|id| GetDlgCtrlID(window) == id) };
+        if class_is(window, &[search.class]) && right_id() {
+            search.found = Some(window);
+        }
+        search.found.is_none().into()
+    }
+    let mut search = Search {
+        class,
+        id,
+        found: None,
+    };
+    // SAFETY : `search` survit à l'appel, synchrone.
+    let _ = unsafe {
+        EnumChildWindows(
+            Some(parent),
+            Some(visit),
+            LPARAM((&raw mut search) as isize),
+        )
+    };
+    search.found
+}
+
+/// Texte d'un contrôle d'une autre application, sans attendre une application bloquée.
+fn text_of(window: HWND) -> String {
+    let mut buffer = [0u16; 1024];
+    let mut length = 0;
+    // SAFETY : tampon local dont la taille est transmise ; Windows copie le texte.
+    unsafe {
+        SendMessageTimeoutW(
+            window,
+            WM_GETTEXT,
+            WPARAM(buffer.len()),
+            LPARAM(buffer.as_mut_ptr() as isize),
+            SMTO_ABORTIFHUNG,
+            500,
+            Some(&mut length),
+        )
+    };
+    String::from_utf16_lossy(&buffer[..length.min(buffer.len())])
+}
+
+/// Dossier dont la barre d'adresse n'écrit que le nom, comme « Bureau ».
+fn known_folder(address: &str) -> Option<PathBuf> {
+    [
+        FOLDERID_Desktop,
+        FOLDERID_Documents,
+        FOLDERID_Downloads,
+        FOLDERID_Pictures,
+        FOLDERID_Music,
+        FOLDERID_Videos,
+    ]
+    .iter()
+    .find_map(|id| {
+        // SAFETY : chaînes allouées par le Shell, libérées après copie.
+        unsafe {
+            let item: IShellItem = SHGetKnownFolderItem(id, KF_FLAG_DEFAULT, None).ok()?;
+            let text = |form| {
+                let name = item.GetDisplayName(form).ok()?;
+                let copy = OsString::from_wide(name.as_wide());
+                CoTaskMemFree(Some(name.0.cast()));
+                Some(copy)
+            };
+            let name = text(SIGDN_NORMALDISPLAY)?;
+            let same = address.rsplit(": ").next() == name.to_str();
+            same.then(|| text(SIGDN_FILESYSPATH)).flatten()
+        }
+    })
+    .map(PathBuf::from)
+}
+
+fn extensions_hidden() -> bool {
+    let (mut value, mut size) = (1u32, 4u32);
+    // SAFETY : tampon de quatre octets pour une valeur DWORD.
+    let _ = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"),
+            w!("HideFileExt"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&raw mut value).cast()),
+            Some(&mut size),
+        )
+    };
+    value != 0
+}
+
+/// Élément choisi dans une boîte « Ouvrir ». Les interfaces Shell n'y sont accessibles que
+/// de l'intérieur : lire l'adresse et le nom affichés évite d'injecter du code.
+fn dialog_path(window: HWND) -> std::result::Result<PathBuf, SelectionError> {
+    const ADDRESS: i32 = 1001;
+    const MAX_NAMES: usize = 20_000;
+    let lost = |e: windows::core::Error| SelectionError::Unavailable(e.message());
+    let address = descendant(window, "ToolbarWindow32", Some(ADDRESS))
+        .map(text_of)
+        .unwrap_or_default();
+    let folder = dialog::folder(&address)
+        .or_else(|| known_folder(&address))
+        .ok_or(SelectionError::NotFileSystem)?;
+    let list = descendant(window, "SHELLDLL_DefView", None)
+        .and_then(|view| child(view, w!("DirectUIHWND")))
+        .ok_or(SelectionError::NotFileSystem)?;
+    // SAFETY : interfaces COM valides sur ce thread ; les erreurs sont propagées.
+    let shown = unsafe {
+        let automation: IUIAutomation =
+            CoCreateInstance(&CUIAutomation, None, CLSCTX_ALL).map_err(lost)?;
+        let root = automation.ElementFromHandle(list).map_err(lost)?;
+        let selected = automation
+            .CreatePropertyCondition(UIA_SelectionItemIsSelectedPropertyId, &VARIANT::from(true))
+            .map_err(lost)?;
+        let found = root
+            .FindAll(TreeScope_Descendants, &selected)
+            .map_err(lost)?;
+        match found.Length().map_err(lost)? {
+            0 => return Err(SelectionError::Empty),
+            1 => {}
+            _ => return Err(SelectionError::Multiple),
+        }
+        let name = found.GetElement(0).and_then(|e| e.CurrentName());
+        name.map_err(lost)?.to_string()
+    };
+    let names: Vec<String> = std::fs::read_dir(&folder)
+        .map_err(|e| SelectionError::Unavailable(e.to_string()))?
+        .take(MAX_NAMES)
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect();
+    dialog::resolve(&shown, &names, extensions_hidden())
+        .map(|name| folder.join(name))
+        .ok_or(SelectionError::NotFileSystem)
 }
 
 fn icon_monitor(view: &IShellView) -> Result<Monitor> {

@@ -2,12 +2,16 @@
 //!
 //! Il s'exécute à basse intégrité, sans privilège, dans un job limité. Un crash,
 //! une boucle ou une fuite s'arrête ici ; l'hôte affiche simplement une erreur.
+use rquicklook::page::{self, Word};
 use rquicklook::preview::{Bitmap, PreviewError};
 use rquicklook::provider::DecodeMode;
 use rquicklook::wire;
 use std::io::Read;
 use windows::core::{w, Interface, HRESULT, HSTRING};
 use windows::Data::Pdf::{PdfDocument, PdfPageRenderOptions};
+use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
+use windows::Media::Ocr::OcrEngine;
+use windows::Storage::Streams::DataWriter;
 use windows::Storage::Streams::{IRandomAccessStream, InMemoryRandomAccessStream};
 use windows::Win32::Foundation::{SIZE, WINCODEC_ERR_COMPONENTNOTFOUND};
 use windows::Win32::Graphics::Gdi::DeleteObject;
@@ -301,6 +305,65 @@ fn pdf(job: &Job, bytes: &[u8]) -> Result<Bitmap, PreviewError> {
     bitmap.page = index;
     bitmap.pages = pages;
     Ok(bitmap)
+}
+
+/// Écrit les mots reconnus sur une page de PDF. Windows ne donne pas le texte d'un PDF :
+/// la page est lue comme une image, ce qui vaut aussi pour un document numérisé.
+pub fn words(page: &str) -> i32 {
+    let Ok(page) = page.parse() else { return 2 };
+    match recognize(page) {
+        Ok(words) => i32::from(page::write(&mut std::io::stdout().lock(), &words).is_err()),
+        Err(_) => 1,
+    }
+}
+
+fn recognize(page: u32) -> Result<Vec<Word>, PreviewError> {
+    /// Environ 220 points par pouce pour une page A4.
+    const EDGE: u32 = 2600;
+    // SAFETY : initialisation COM du seul thread de ce processus.
+    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
+        .ok()
+        .map_err(failure)?;
+    let job = Job {
+        mode: DecodeMode::Pdf,
+        page,
+        max_edge: EDGE,
+        // Windows rend la page à l'échelle de l'écran, donc jusqu'à seize fois plus grande.
+        source_pixels: 120_000_000,
+        output_pixels: 16_000_000,
+        path: String::new(),
+    };
+    let bitmap = pdf(&job, &input()?)?;
+    let (width, height) = (bitmap.width as f32, bitmap.height as f32);
+    let read = || -> windows::core::Result<Vec<Word>> {
+        let writer = DataWriter::new()?;
+        writer.WriteBytes(&bitmap.pixels)?;
+        let picture = SoftwareBitmap::CreateCopyFromBuffer(
+            &writer.DetachBuffer()?,
+            BitmapPixelFormat::Bgra8,
+            bitmap.width as i32,
+            bitmap.height as i32,
+        )?;
+        // Échoue si aucune langue de l'utilisateur n'a de reconnaissance installée.
+        let engine = OcrEngine::TryCreateFromUserProfileLanguages()?;
+        let result = engine.RecognizeAsync(&picture)?.join()?;
+        let mut words = Vec::new();
+        for (number, line) in result.Lines()?.into_iter().enumerate() {
+            for word in line.Words()? {
+                let r = word.BoundingRect()?;
+                words.push(Word {
+                    left: r.X / width,
+                    top: r.Y / height,
+                    right: (r.X + r.Width) / width,
+                    bottom: (r.Y + r.Height) / height,
+                    line: number as u32,
+                    text: word.Text()?.to_string_lossy(),
+                });
+            }
+        }
+        Ok(words)
+    };
+    read().map_err(failure)
 }
 
 fn thumbnail(job: &Job) -> Result<Bitmap, PreviewError> {

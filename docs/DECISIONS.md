@@ -28,6 +28,14 @@ Coût : environ 40 Mio et 250 ms à l’ouverture.
 
 **Choix** : `IMFMediaEngine` dans l’AppContainer, images copiées dans une mémoire partagée. **Raisons** : codecs et synchronisation du son fournis par Windows, aucun décodeur à livrer, et un fichier hostile reste confiné. **Coût** : une copie par image ; `mfplat.dll` manque aux éditions N, d’où son chargement différé. **Écarté** : partager une texture entre les deux processus, plus rapide mais ouvrant au processus isolé un accès au pilote graphique de l’hôte.
 
+## Texte des PDF par reconnaissance
+
+**Choix** : `Windows.Media.Ocr` sur l’image de la page, dans l’AppContainer. **Raisons** : `Windows.Data.Pdf` ne donne pas le texte ; un lecteur de PDF complet (PDFium, 5 Mio environ) serait une dépendance lourde et une surface d’attaque de plus. La reconnaissance lit aussi les pages numérisées. **Coût** : des erreurs possibles et une demi-seconde environ, après l’affichage et sans le retarder. **Marche arrière** : `Decoder::words` est le seul point de contact.
+
+## Boîtes « Ouvrir »
+
+Ces boîtes n’offrent pas l’interface COM de l’Explorateur. Injecter du code dans l’application est exclu : le dossier vient donc de la barre d’adresse et le nom de l’élément sélectionné, puis le fichier est cherché sur le disque. En cas de doute, aucun fichier n’est choisi.
+
 ## Mise à jour automatique
 
 L’adresse `releases/latest` redirige vers la version : ni API, ni jeton, ni JSON. WinHTTP évite une pile réseau embarquée. L’installateur Inno Setup déjà testé fait le remplacement et rouvre l’application, même après un échec. Une version tentée n’est pas reproposée avant trois jours, sinon un échec tournerait en boucle. **Limite assumée** : sans certificat, la confiance repose sur HTTPS et le compte GitHub du projet.

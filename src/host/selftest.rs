@@ -24,6 +24,36 @@ const PDF: &[u8] = b"%PDF-1.4
 trailer<</Size 4/Root 1 0 R>>
 %%EOF";
 
+/// Une page qui porte « Bonjour ».
+const PDF_TEXT: &[u8] = b"%PDF-1.4
+1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj
+2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj
+3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 400 200]/Contents 5 0 R/Resources<</Font<</F 4 0 R>>>>>>endobj
+4 0 obj<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>endobj
+5 0 obj<</Length 37>>stream
+BT /F 40 Tf 60 90 Td (Bonjour) Tj ET 
+endstream endobj
+trailer<</Size 6/Root 1 0 R>>
+%%EOF";
+
+/// Deux images d'un pixel, à un dixième de seconde.
+const GIF: &[u8] = b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff\
+!\xf9\x04\0\x0a\0\0\0,\0\0\0\0\x01\0\x01\0\0\x02\x02\x44\x01\0\
+!\xf9\x04\0\x0a\0\0\0,\0\0\0\0\x01\0\x01\0\0\x02\x02\x4c\x01\0;";
+
+/// Une seconde de silence, en WAV.
+fn silence() -> Vec<u8> {
+    let mut out = b"RIFF".to_vec();
+    out.extend(16_036u32.to_le_bytes());
+    out.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+    out.extend(8000u32.to_le_bytes());
+    out.extend(16_000u32.to_le_bytes());
+    out.extend(b"\x02\0\x10\0data");
+    out.extend(16_000u32.to_le_bytes());
+    out.resize(16_044, 0);
+    out
+}
+
 /// AVI non compressé : dix images grises de 16 × 16 en une seconde.
 fn tiny_video() -> Vec<u8> {
     const FRAME: u32 = 16 * 16 * 3;
@@ -166,9 +196,41 @@ fn checks(folder: &Path) -> std::io::Result<String> {
     let played = Sandbox::default().play("avi", &source, &request, &budget, &cancel);
     let elapsed = start.elapsed();
     report += &match played {
-        Ok((16, 16)) => format!("video: ok ({} ms)\n", elapsed.as_millis()),
+        Ok(Some((16, 16))) => format!("video: ok ({} ms)\n", elapsed.as_millis()),
         Ok(size) => format!("video: ECHEC {size:?}\n"),
         Err(e) => format!("video: indisponible, {e}\n"),
+    };
+
+    std::fs::write(&image, silence())?;
+    let start = Instant::now();
+    let played = Sandbox::default().play("wav", &source, &request, &budget, &cancel);
+    let elapsed = start.elapsed();
+    report += &match played {
+        Ok(None) => format!("son: ok ({} ms)\n", elapsed.as_millis()),
+        Ok(size) => format!("son: ECHEC {size:?}\n"),
+        Err(e) => format!("son: indisponible, {e}\n"),
+    };
+
+    std::fs::write(&image, GIF)?;
+    report += if !crate::window::animations_wanted() {
+        "animation: désactivée dans Windows\n"
+    } else if Sandbox::default().animate(&source, &request, &budget, &cancel) {
+        "animation: ok\n"
+    } else {
+        "animation: ECHEC\n"
+    };
+
+    // Dépend des langues installées dans Windows : une absence n'est pas un échec.
+    std::fs::write(&image, PDF_TEXT)?;
+    let start = Instant::now();
+    let words = Sandbox::default().words(&source, &request, &budget, &cancel);
+    let elapsed = start.elapsed();
+    report += &match words {
+        Ok(words) if words.iter().any(|w| w.text == "Bonjour") => {
+            format!("texte des pdf: ok ({} ms)\n", elapsed.as_millis())
+        }
+        Ok(words) => format!("texte des pdf: ECHEC, {} mots\n", words.len()),
+        Err(e) => format!("texte des pdf: indisponible, {e}\n"),
     };
 
     let target = folder.join("interdit.txt");

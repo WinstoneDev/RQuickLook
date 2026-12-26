@@ -1,5 +1,5 @@
 //! Pilote du lecteur isolé : le lance, lit ses images, lui envoie les commandes.
-use crate::sandbox::Child;
+use crate::sandbox::{Child, Playing};
 use rquicklook::playback::{Command, Update, SLOTS, SLOT_BYTES};
 use rquicklook::preview::PreviewError;
 use rquicklook::provider::{Budget, CancelToken};
@@ -80,9 +80,8 @@ pub struct Player {
 impl Player {
     /// Lance le lecteur et attend la première image, en pause.
     pub fn open(
-        extension: &str,
+        job: Playing,
         file: &File,
-        edge: u32,
         budget: &Budget,
         cancel: &CancelToken,
         wake: fn(),
@@ -90,7 +89,7 @@ impl Player {
         let other = |e: windows::core::Error| PreviewError::Other(e.message());
         let shared = Shared::new().map_err(other)?;
         let (mut child, mut pipe) =
-            Child::start_player(extension, file, *shared.handle, edge).map_err(other)?;
+            Child::start_player(job, file, *shared.handle).map_err(other)?;
         // Un tube plein ne doit jamais bloquer l'interface.
         let (commands, queue) = channel::<Command>();
         std::thread::spawn(move || {

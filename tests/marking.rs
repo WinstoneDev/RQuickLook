@@ -1,5 +1,5 @@
 //! Sélection de texte dans l'aperçu : étendue, mots, lignes et copie.
-use rquicklook::marking::{Mark, Unit};
+use rquicklook::marking::{step, Mark, Step, Unit};
 
 const TEXT: &str = "let été = 12;\n\n  fin 漢字";
 
@@ -62,4 +62,34 @@ fn copied_text_uses_windows_line_breaks() {
     assert_eq!(copy("a\r\nb\n"), "a\r\nb\r\n\0");
     // Un caractère nul couperait la suite dans le presse-papiers.
     assert_eq!(copy("a\0b"), "a\u{FFFD}b\0");
+}
+
+#[test]
+fn keyboard_moves_one_end_of_the_selection() {
+    let mut mark = Mark::new(TEXT, at("été"), Unit::Word);
+    mark.move_caret(TEXT, step(TEXT, mark.caret(), Step::Char, false));
+    assert_eq!(&TEXT[mark.range()], "ét");
+    // Passer de l'autre côté du point de départ inverse la sélection.
+    mark.move_caret(TEXT, 0);
+    assert_eq!(&TEXT[mark.range()], "let ");
+    mark.move_caret(TEXT, at("été"));
+    assert!(mark.range().is_empty());
+}
+
+#[test]
+fn steps_follow_letters_words_and_lines() {
+    let from = |by, forward, start: usize| step(TEXT, start, by, forward);
+    assert_eq!(from(Step::Word, true, 0), at("été"));
+    assert_eq!(from(Step::Word, false, at("= 12")), at("été"));
+    assert_eq!(from(Step::Line, true, 0), at("\n"));
+    assert_eq!(from(Step::Line, false, at("fin")), at("  fin"));
+    assert_eq!(from(Step::Text, true, 3), TEXT.len());
+    assert_eq!(from(Step::Char, true, TEXT.len()), TEXT.len());
+    assert_eq!(from(Step::Char, false, 0), 0);
+    // Lettre et accent séparés avancent ensemble ; une fin de ligne compte pour un pas.
+    let split = "e\u{301}a\n\nb";
+    assert_eq!(step(split, 0, Step::Char, true), 3);
+    assert_eq!(step(split, 3, Step::Char, false), 0);
+    assert_eq!(step(split, 4, Step::Char, true), 5);
+    assert_eq!(step(split, 5, Step::Char, true), 6);
 }

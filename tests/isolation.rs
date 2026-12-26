@@ -156,9 +156,11 @@ fn sandboxed_child_works_and_is_confined() {
         "vignettes, processus enfant: refuse",
         "delai: interrompu",
         "annulation: interrompue",
+        "animation: ",
     ] {
         assert!(report.contains(line), "{line} absent de :\n{report}");
     }
+    assert!(!report.contains("ECHEC"), "{report}");
 }
 
 /// La vignette du Shell doit porter le contenu du fichier, pas une icône ni un aplat.

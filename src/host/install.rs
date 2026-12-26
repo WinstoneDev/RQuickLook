@@ -70,6 +70,10 @@ impl Places {
     fn run_key(&self) -> String {
         format!("{}Run", self.registry)
     }
+    /// Où Windows note les programmes que l'utilisateur a désactivés au démarrage.
+    fn approved_key(&self) -> String {
+        format!(r"{}Explorer\StartupApproved\Run", self.registry)
+    }
     fn uninstall_key(&self) -> String {
         format!(r"{}Uninstall\{NAME}", self.registry)
     }
@@ -128,12 +132,14 @@ fn set_number(key: &str, name: &str, value: u32) -> io::Result<()> {
     })
 }
 
+/// Vrai si Windows lancera vraiment le programme.
 pub fn autostart() -> bool {
+    let places = Places::current();
     // SAFETY : test de présence, sans tampon.
-    unsafe {
+    let declared = unsafe {
         RegGetValueW(
             HKEY_CURRENT_USER,
-            &wide(&Places::current().run_key()),
+            &wide(&places.run_key()),
             &wide(NAME),
             RRF_RT_REG_SZ,
             None,
@@ -141,11 +147,35 @@ pub fn autostart() -> bool {
             None,
         )
     }
-    .is_ok()
+    .is_ok();
+    declared && !disabled_by_windows(&places)
+}
+
+/// Désactivé dans les Paramètres ou le Gestionnaire des tâches : la valeur Run demeure,
+/// mais le premier octet de cette marque devient impair.
+fn disabled_by_windows(places: &Places) -> bool {
+    let (mut mark, mut size) = ([0u8; 12], 12u32);
+    // SAFETY : tampon local dont la taille est transmise.
+    let read = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            &wide(&places.approved_key()),
+            &wide(NAME),
+            RRF_RT_REG_BINARY,
+            None,
+            Some(mark.as_mut_ptr().cast()),
+            Some(&mut size),
+        )
+    };
+    read.is_ok() && mark[0] & 1 == 1
 }
 
 pub fn set_autostart(on: bool) -> io::Result<()> {
     let places = Places::current();
+    // Sans marque, Windows suit la valeur Run. Une ancienne désactivation l'emporterait.
+    let approved = wide(&places.approved_key());
+    // SAFETY : suppression d'une valeur nommée ; son absence est acceptée.
+    check(unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, &approved, &wide(NAME)) })?;
     if on {
         // La copie qui tourne : le dossier d'installation est au choix de l'utilisateur.
         let program = std::env::current_exe()?;
