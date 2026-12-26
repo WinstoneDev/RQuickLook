@@ -111,6 +111,21 @@ begin
     Result := CustomMessage('StillRunning');
 end;
 
+{ Mise à jour demandée par l'application : la rouvrir, même si l'installation a échoué. }
+procedure DeinitializeSetup();
+var
+  From: String;
+  Code: Integer;
+begin
+  From := ExpandConstant('{param:UPDATEFROM}');
+  if From <> '' then
+  try
+    Exec(ExpandConstant('{app}\RQuickLook.exe'), '--updated ' + AddQuotes(From), '', SW_SHOWNORMAL, ewNoWait, Code);
+  except
+    { Dossier encore inconnu : l'installation n'a pas commencé. }
+  end;
+end;
+
 function InitializeUninstall(): Boolean;
 begin
   Result := QuitRunning();

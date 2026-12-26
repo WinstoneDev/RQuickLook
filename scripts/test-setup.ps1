@@ -38,8 +38,12 @@ Assert (-not $app.HasExited) 'application en attente'
 Invoke-Checked $Setup $options
 Assert $app.HasExited 'instance fermée pendant la mise à jour'
 
-$app = Start-Process $exe -PassThru
-Start-Sleep 2
+# Comme le fait l'application elle-même : elle doit revenir toute seule.
+Invoke-Checked $Setup ($options + '/UPDATEFROM=0.0.1')
+Start-Sleep 3
+$app = Get-Process RQuickLook -ErrorAction SilentlyContinue | Where-Object Path -eq $exe
+Assert (@($app).Count -eq 1) 'application rouverte après une mise à jour automatique'
+$null = $app.Handle
 Invoke-Checked $exe '--autostart', 'on'
 Assert (Test-Autostart) 'démarrage activé depuis le menu'
 Invoke-Checked $exe '--self-test'

@@ -56,6 +56,27 @@ impl Language {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Updates {
+    /// Télécharger et installer dès qu'aucun aperçu n'est ouvert.
+    #[default]
+    Auto,
+    /// Prévenir seulement.
+    Notify,
+    /// Ne jamais contacter GitHub de soi-même.
+    Off,
+}
+
+impl Updates {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Notify => "notify",
+            Self::Off => "off",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
     pub shortcut: Shortcut,
@@ -64,6 +85,7 @@ pub struct Config {
     pub wrap: bool,
     /// Son des vidéos.
     pub sound: bool,
+    pub updates: Updates,
     pub cache_mb: u32,
     pub excluded: Vec<PathBuf>,
     /// Lignes d'une version future, rendues telles quelles.
@@ -78,6 +100,7 @@ impl Default for Config {
             theme: Theme::Auto,
             wrap: true,
             sound: true,
+            updates: Updates::Auto,
             cache_mb: 32,
             excluded: Vec::new(),
             unknown: Vec::new(),
@@ -143,6 +166,13 @@ impl Config {
                     }
                     Err(_) => false,
                 },
+                "updates" => {
+                    let known = [Updates::Auto, Updates::Notify, Updates::Off];
+                    let found = known.into_iter().find(|u| u.name() == value);
+                    // Valeur incomprise : ne rien installer sans l'avis de l'utilisateur.
+                    config.updates = found.unwrap_or(Updates::Notify);
+                    found.is_some()
+                }
                 "cache_mb" => match value.parse::<u32>() {
                     Ok(v) if v <= 1024 => {
                         config.cache_mb = v;
@@ -177,11 +207,11 @@ impl Config {
         let mut out = String::from(tr(
             "# RQuickLook. Relire avec « Recharger la configuration » dans la zone de notification.\n\
              # shortcut : space, ctrl+space, f3, ctrl+alt+p…   theme : auto, light, dark\n\
-             # language : auto, fr, en\n\
+             # language : auto, fr, en   updates : auto, notify, off\n\
              # exclude : un dossier absolu par ligne, sous-dossiers compris\n",
             "# RQuickLook. Apply changes with \"Reload configuration\" in the notification area.\n\
              # shortcut: space, ctrl+space, f3, ctrl+alt+p...   theme: auto, light, dark\n\
-             # language: auto, fr, en\n\
+             # language: auto, fr, en   updates: auto, notify, off\n\
              # exclude: one absolute folder per line, subfolders included\n",
         ));
         let _ = writeln!(out, "version = {VERSION}");
@@ -190,6 +220,7 @@ impl Config {
         let _ = writeln!(out, "theme = {}", self.theme.name());
         let _ = writeln!(out, "wrap = {}", self.wrap);
         let _ = writeln!(out, "sound = {}", self.sound);
+        let _ = writeln!(out, "updates = {}", self.updates.name());
         let _ = writeln!(out, "cache_mb = {}", self.cache_mb);
         for path in &self.excluded {
             let _ = writeln!(out, "exclude = {}", path.display());

@@ -17,6 +17,7 @@ pub mod selection;
 pub mod session;
 pub mod sniff;
 pub mod text;
+pub mod update;
 pub mod wire;
 
 use std::io::Read;

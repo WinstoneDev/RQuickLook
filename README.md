@@ -17,8 +17,8 @@
 ## Pourquoi
 
 - **Rapide** : un texte de 64 Kio s’affiche en 54 ms au 95e centile sur la machine de développement.
-- **Discret** : environ 2 Mio de mémoire au repos. Pas de navigateur embarqué, pas de compte, pas de réseau.
-- **Prudent** : images et PDF sont décodés dans un processus isolé, sans accès à vos autres fichiers ni au réseau. HTML et SVG s’affichent comme du code.
+- **Discret** : environ 2 Mio de mémoire au repos. Pas de navigateur embarqué, pas de compte, aucune donnée envoyée.
+- **Prudent** : images, PDF et vidéos sont décodés dans un processus isolé, sans accès à vos autres fichiers ni au réseau. HTML et SVG s’affichent comme du code.
 - **Respectueux du clavier** : l’Explorateur garde le focus. Espace reste un espace pendant un renommage ou une recherche.
 
 Les conditions de mesure sont dans [docs/MESURES.md](docs/MESURES.md).
@@ -35,6 +35,8 @@ Choisir le fichier adapté dans la [dernière version](https://github.com/Winsto
 
 L’assistant propose le dossier, les raccourcis et le démarrage avec Windows. Aucun droit d’administrateur n’est demandé. La désinstallation se fait dans Paramètres > Applications.
 
+L’application se met ensuite à jour seule : une vérification par jour auprès de GitHub, désactivable depuis la zone de notification. La version portable prévient seulement.
+
 ![Assistant d’installation](docs/images/installation.png)
 
 > L’exécutable n’est pas signé. Windows SmartScreen peut afficher un avertissement au premier lancement. Chaque version fournit `SHA256SUMS.txt` et une attestation de provenance pour vérifier le téléchargement, voir [SECURITY.md](SECURITY.md).
@@ -49,9 +51,9 @@ Développé et essayé sur Windows 11. Windows 10 (1809 ou plus) est accepté pa
 | Flèches | Changer de fichier dans l’Explorateur, l’aperçu suit |
 | Échap | Fermer et rendre le focus |
 
-Après un clic dans l’aperçu ou Alt+Tab : flèches et Page pour défiler ou changer de page, `+` `-` `0` pour le zoom, `R` pivoter, `W` retour à la ligne, `T` thème, Tab pour parcourir les boutons. Dans un texte, sélectionner à la souris ou avec Ctrl+A, puis copier avec Ctrl+C. Ctrl+F cherche dans le texte, F3 passe au résultat suivant.
+Après un clic dans l’aperçu ou Alt+Tab : flèches et Page pour défiler ou changer de page, `+` `-` `0` pour le zoom, `R` pivoter, `W` retour à la ligne, `T` thème, Tab pour parcourir les boutons. Dans un texte, sélectionner à la souris ou avec Ctrl+A, puis copier avec Ctrl+C. Ctrl+F cherche dans le texte, F3 passe au résultat suivant. Dans une vidéo : clic ou Entrée pour la pause, flèches pour avancer ou reculer de cinq secondes, `M` pour le son.
 
-L’icône de la zone de notification permet de mettre en pause, de suivre le thème de Windows, d’activer le démarrage automatique et d’ouvrir la configuration : raccourci, langue, dossiers exclus, taille du cache.
+L’icône de la zone de notification permet de mettre en pause, de suivre le thème de Windows, d’activer le démarrage et les mises à jour automatiques, et d’ouvrir la configuration : raccourci, langue, son, dossiers exclus, taille du cache.
 
 ## Formats
 
@@ -63,11 +65,12 @@ L’icône de la zone de notification permet de mettre en pause, de suivre le th
 - **Images** : PNG, JPEG, GIF (première image), BMP, WebP, TIFF, icônes, et HEIF si le codec Windows est installé.
 - **PDF** : page par page, avec zoom et rotation.
 - **Archives ZIP et dossiers** : sommaire, sans rien extraire.
-- **Vidéos et documents Office** : vignette de Windows, sinon une fiche informative.
+- **Vidéos** : lecture avec le son, selon les codecs de Windows (MP4, MOV, MKV, WebM, AVI, WMV).
+- **Documents Office** : vignette de Windows, sinon une fiche informative.
 
 Le type vient du contenu, jamais de l’extension. Un fichier présent en ligne uniquement n’est téléchargé qu’après accord.
 
-Pas encore possible : chercher ou copier le texte d’un PDF, lire une vidéo. Voir [docs/LIMITES.md](docs/LIMITES.md).
+Pas encore possible : chercher ou copier le texte d’un PDF, animer un GIF. Voir [docs/LIMITES.md](docs/LIMITES.md).
 
 ## Compiler
 

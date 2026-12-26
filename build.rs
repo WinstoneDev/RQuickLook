@@ -2,9 +2,9 @@
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=assets");
-    // Absentes des éditions N de Windows : ne les chercher qu'au moment de lire une vidéo.
+    // Chargées à l'usage : inutiles au repos, et mfplat manque aux éditions N de Windows.
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
-        for dll in ["mfplat.dll", "d3d11.dll"] {
+        for dll in ["mfplat.dll", "d3d11.dll", "winhttp.dll"] {
             println!("cargo:rustc-link-arg-bin=rquicklook-host=/DELAYLOAD:{dll}");
         }
         println!("cargo:rustc-link-arg-bin=rquicklook-host=delayimp.lib");

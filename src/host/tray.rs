@@ -20,16 +20,20 @@ pub enum Command {
     EditConfig,
     ReloadConfig,
     Autostart,
+    AutoUpdate,
+    CheckUpdate,
     Quit,
 }
 
-const COMMANDS: [Command; 7] = [
+const COMMANDS: [Command; 9] = [
     Command::Pause,
     Command::ThemeAuto,
     Command::Language,
     Command::EditConfig,
     Command::ReloadConfig,
     Command::Autostart,
+    Command::AutoUpdate,
+    Command::CheckUpdate,
     Command::Quit,
 ];
 
@@ -108,7 +112,8 @@ pub fn notify(window: HWND, text: &str) {
 }
 
 /// Ouvre le menu sur clic. Bloque jusqu'au choix en pompant les messages.
-pub fn on_message(window: HWND, lparam: LPARAM) -> Option<Command> {
+/// `auto_update` : état de la case correspondante.
+pub fn on_message(window: HWND, lparam: LPARAM, auto_update: bool) -> Option<Command> {
     if !matches!(
         lparam.0 as u32,
         WM_RBUTTONUP | WM_LBUTTONUP | WM_CONTEXTMENU
@@ -137,6 +142,13 @@ pub fn on_message(window: HWND, lparam: LPARAM) -> Option<Command> {
                     tr("Modifier la configuration…", "Edit configuration…"),
                     false,
                 ),
+                Command::AutoUpdate => (
+                    tr("Mises à jour automatiques", "Automatic updates"),
+                    auto_update,
+                ),
+                Command::CheckUpdate => {
+                    (tr("Rechercher une mise à jour", "Check for updates"), false)
+                }
                 Command::ReloadConfig => (
                     tr("Recharger la configuration", "Reload configuration"),
                     false,

@@ -28,6 +28,7 @@ Chaque demande porte une génération. Le réducteur ignore toute réponse qui n
 | provider | Port `PreviewProvider`, budget, annulation, port `Decoder` |
 | sniff, text, archive, highlight | Lecture des contenus |
 | layout, marking, search | Découpage du texte, géométrie, zoom, sélection, recherche |
+| playback, update | Messages du lecteur vidéo ; versions, empreintes et nouvel essai |
 | lang | Langue courante ; chaque texte porte ses deux versions |
 | cache, config, wire | LRU, configuration versionnée, échange avec le processus isolé |
 
@@ -39,9 +40,22 @@ Chaque demande porte une génération. Le réducteur ignore toute réponse qui n
 | content, paint | Vues et primitives Direct2D |
 | explorer, keyboard | Sélection par COM, crochet clavier |
 | sandbox, worker, selftest | Processus restreint, décodage, contrôle du confinement |
+| video, player | Lecteur exécuté dans le bac à sable, et son pilote côté hôte |
+| update | Téléchargement par WinHTTP, lancement de l’installateur |
 | tray, install, clipboard, accessibility | Zone de notification, installation, copie, UI Automation |
 
 `src/main.rs` reste l’outil de diagnostic multiplateforme : statut 0 ou 2.
+
+## Lecture d’une vidéo
+
+~~~text
+video (processus isolé)  Media Foundation → image → mémoire partagée
+   → tube : Update{emplacement, position, durée…}
+   → player (thread d’écoute) → WM_MEDIA → window → Direct2D
+window → player → tube : Command{Play, Pause, Seek, Volume, Size, Release}
+~~~
+
+Trois emplacements circulent. Le lecteur n’écrit que dans un emplacement rendu par `Release` ; une image en retard est remplacée, jamais mise en file. Le son est joué par le processus isolé.
 
 ## Règles
 

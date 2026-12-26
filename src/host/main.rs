@@ -24,6 +24,8 @@ mod selftest;
 #[cfg(windows)]
 mod tray;
 #[cfg(windows)]
+mod update;
+#[cfg(windows)]
 mod video;
 #[cfg(windows)]
 mod window;
@@ -31,7 +33,7 @@ mod window;
 mod worker;
 
 #[cfg(windows)]
-use rquicklook::lang::tr;
+use rquicklook::{lang::tr, update::Version};
 
 #[cfg(windows)]
 const HELP: &str = "\
@@ -41,6 +43,7 @@ rquicklook-host --install          installer pour l’utilisateur courant
 rquicklook-host --uninstall [--purge]
 rquicklook-host --autostart on|off
 rquicklook-host --quit             fermer l’instance active
+rquicklook-host --check-update     comparer avec la dernière version publiée
 rquicklook-host --self-test        vérifier l’isolation du décodage
 Option : --trace FICHIER           noter les latences en millisecondes";
 
@@ -52,6 +55,7 @@ rquicklook-host --install          install for the current user
 rquicklook-host --uninstall [--purge]
 rquicklook-host --autostart on|off
 rquicklook-host --quit             close the running instance
+rquicklook-host --check-update     compare with the latest published version
 rquicklook-host --self-test        check that decoding is isolated
 Option: --trace FILE               record latencies in milliseconds";
 
@@ -91,8 +95,16 @@ fn main() {
                 "RQuickLook is already running in the notification area.",
             )
             .into()),
-            false => ui(window::Mode::Resident),
+            false => ui(window::Mode::Resident(None)),
         },
+        // Lancé par le programme d'installation après une mise à jour silencieuse.
+        ["--updated", from] => match already_running() {
+            true => Ok(()),
+            false => ui(window::Mode::Resident(Version::parse(from))),
+        },
+        ["--check-update"] => io(update::published().map(|version| {
+            message(&format!("{} / {version}", Version::current()), false);
+        })),
         ["--preview", path] => std::path::absolute(path)
             .map_err(|e| e.to_string())
             .and_then(|path| ui(window::Mode::Once(path))),

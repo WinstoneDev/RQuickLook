@@ -7,8 +7,9 @@ use crate::explorer::{self, ExplorerSource};
 use crate::paint::{area, wide, Align, Area, Canvas, Painter, Palette, Style};
 use crate::player::Player;
 use crate::sandbox::Sandbox;
+use crate::update::{self, Found};
 use crate::{accessibility, clipboard, install, keyboard, tray};
-use rquicklook::config::{Config, Language, Theme};
+use rquicklook::config::{Config, Language, Theme, Updates};
 use rquicklook::keys::{KeyAction, Shortcut};
 use rquicklook::lang::{self, plural, tr, Lang};
 use rquicklook::layout::{human_size, window_rect};
@@ -19,6 +20,7 @@ use rquicklook::provider::{Budget, CancelToken, Engine};
 use rquicklook::search::{Search, MAX_QUERY};
 use rquicklook::selection::{Generation, Monitor, Rect, Selection, SelectionSource, WindowId};
 use rquicklook::session::{Effect, Event, Phase, Session};
+use rquicklook::update::Version;
 use std::cell::RefCell;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
@@ -70,6 +72,13 @@ const TIMER_REFINE: usize = 3;
 const TIMER_PURGE: usize = 4;
 const TIMER_SCROLL: usize = 5;
 const TIMER_COPIED: usize = 6;
+/// Recherche périodique d'une nouvelle version.
+const TIMER_CHECK: usize = 7;
+/// Installation reportée à la fin de l'aperçu.
+const TIMER_INSTALL: usize = 8;
+const FIRST_CHECK_MS: u32 = 60_000;
+const CHECK_MS: u32 = 24 * 3600 * 1000;
+const INSTALL_MS: u32 = 30_000;
 const SCROLL_MS: u32 = 40;
 /// Durée de la coche qui confirme une copie.
 const COPIED_MS: u32 = 1500;
@@ -91,7 +100,8 @@ thread_local! {
 
 pub enum Mode {
     /// Attend la touche d'aperçu dans l'Explorateur.
-    Resident,
+    /// La version précédente est donnée au retour d'une mise à jour.
+    Resident(Option<Version>),
     /// Affiche un fichier puis s'arrête.
     Once(PathBuf),
 }
@@ -102,6 +112,8 @@ type Query = (Generation, bool);
 enum Input {
     Event(Event),
     Key(KeyAction, Instant),
+    /// Résultat d'une recherche de mise à jour, et vrai si l'utilisateur l'a demandée.
+    Update(std::io::Result<Found>, bool),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -157,6 +169,8 @@ struct App {
     sandbox: Arc<Sandbox>,
     /// Lecteur de la vidéo sur le point d'être affichée.
     arriving: Option<Player>,
+    /// Mise à jour téléchargée, installée dès que l'aperçu est fermé.
+    update: Option<(PathBuf, Version)>,
     inbox: Receiver<Input>,
     outbox: Sender<Input>,
     shell: Sender<Query>,
@@ -222,13 +236,19 @@ pub fn run(mode: Mode, trace: Option<PathBuf>) -> Result<()> {
         let app = App::new(window, &mode, trace)?;
         APP.set(Some(app));
         match mode {
-            Mode::Resident => {
+            Mode::Resident(previous) => {
                 let sender = with_app(|app| app.outbox.clone()).ok_or(E_FAIL)?;
                 keyboard::start(window, move |action| {
                     let _ = sender.send(Input::Key(action, Instant::now()));
                     wake();
                 })?;
                 tray::add(window);
+                if previous.is_some_and(|from| from < Version::current()) {
+                    let done = tr("Mise à jour installée : version ", "Updated to version ");
+                    tray::notify(window, &format!("{done}{}", Version::current()));
+                }
+                // Laisser le démarrage de Windows se terminer.
+                SetTimer(Some(window), TIMER_CHECK, FIRST_CHECK_MS, None);
             }
             Mode::Once(path) => {
                 let monitor = explorer::monitor_of(GetForegroundWindow());
@@ -323,6 +343,7 @@ impl App {
             engine: Arc::new(engine),
             sandbox,
             arriving: None,
+            update: None,
             inbox,
             shell: start_shell(window, outbox.clone()),
             outbox,
@@ -451,6 +472,7 @@ impl App {
                     self.handle(event);
                     self.arriving = None;
                 }
+                Input::Update(result, asked) => self.on_update(result, asked),
                 Input::Key(KeyAction::Close, _) => self.handle(Event::Close),
                 Input::Key(_, at) => {
                     self.pressed_at = Some(at);
@@ -918,6 +940,66 @@ impl App {
         self.redraw();
     }
 
+    /// Cherche une nouvelle version sans bloquer l'interface.
+    fn check_update(&self, asked: bool) {
+        // SAFETY : minuteur de notre fenêtre.
+        unsafe { SetTimer(Some(self.window), TIMER_CHECK, CHECK_MS, None) };
+        let automatic = self.config.updates == Updates::Auto;
+        if !asked && (self.config.updates == Updates::Off || install::is_test()) {
+            return;
+        }
+        let events = self.outbox.clone();
+        std::thread::spawn(move || {
+            let result = update::check(automatic || asked, asked);
+            let _ = events.send(Input::Update(result, asked));
+            wake();
+        });
+    }
+
+    fn on_update(&mut self, result: std::io::Result<Found>, asked: bool) {
+        let text = match result {
+            // Réglage coupé pendant le téléchargement.
+            Ok(Found::Ready(..)) if !asked && self.config.updates != Updates::Auto => return,
+            Ok(Found::Ready(setup, version)) => {
+                self.update = Some((setup, version));
+                self.install_update();
+                return;
+            }
+            Ok(Found::Available(version)) => {
+                if asked {
+                    update::open_page();
+                }
+                format!(
+                    "{}{version}",
+                    tr("Nouvelle version disponible : ", "New version available: ")
+                )
+            }
+            // Une vérification de fond sans résultat ne dérange personne.
+            _ if !asked => return,
+            Ok(Found::UpToDate) => format!(
+                "{} ({})",
+                tr("RQuickLook est à jour", "RQuickLook is up to date"),
+                Version::current()
+            ),
+            Err(e) => format!("{}{e}", tr("Mise à jour impossible : ", "Update failed: ")),
+        };
+        tray::notify(self.window, &text);
+    }
+
+    /// Installe la mise à jour prête, ou attend la fermeture de l'aperçu.
+    fn install_update(&mut self) {
+        if self.session.phase() != Phase::Closed {
+            // SAFETY : minuteur de notre fenêtre.
+            unsafe { SetTimer(Some(self.window), TIMER_INSTALL, INSTALL_MS, None) };
+            return;
+        }
+        if let Some((setup, version)) = self.update.take() {
+            if let Err(e) = update::launch(&setup, version) {
+                self.on_update(Err(e), true);
+            }
+        }
+    }
+
     /// Nouvelle image, ou arrêt du lecteur.
     fn on_media(&mut self) {
         let Content::Video(v) = &mut self.content else {
@@ -1110,6 +1192,14 @@ impl App {
                 };
                 tray::notify(self.window, &text);
             }
+            tray::Command::AutoUpdate => {
+                self.config.updates = match self.config.updates {
+                    Updates::Auto => Updates::Off,
+                    _ => Updates::Auto,
+                };
+                self.save_config();
+            }
+            tray::Command::CheckUpdate => self.check_update(true),
             tray::Command::Autostart => {
                 let wanted = !install::autostart();
                 if let Err(e) = install::set_autostart(wanted) {
@@ -1765,6 +1855,7 @@ impl App {
             Content::Bitmap(b) => format!("{}{} · ", b.percent(view), tr(" %", "%")),
             _ => String::new(),
         };
+        painter.moving = matches!(content, Content::Video(_));
         let result = painter.frame(palette, scale, |c| {
             content.draw(c, view, wrap)?;
             draw_header(c, header, &zoom, buttons, pages.as_ref());
@@ -2172,6 +2263,8 @@ unsafe extern "system" fn procedure(
                     app.handle(Event::SelectionChanged);
                 }
                 TIMER_PURGE => app.rest(),
+                TIMER_CHECK => app.check_update(false),
+                TIMER_INSTALL => app.install_update(),
                 TIMER_SCROLL => app.extend_selection(),
                 TIMER_COPIED => {
                     app.copied = None;
@@ -2279,7 +2372,8 @@ unsafe extern "system" fn procedure(
         }
         WM_TRAY => {
             // Le menu pompe des messages : ne rien emprunter pendant qu'il est ouvert.
-            if let Some(command) = tray::on_message(window, lparam) {
+            let automatic = with_app(|app| app.config.updates == Updates::Auto).unwrap_or(false);
+            if let Some(command) = tray::on_message(window, lparam, automatic) {
                 with_app(|app| app.tray_command(command));
             }
             Some(())

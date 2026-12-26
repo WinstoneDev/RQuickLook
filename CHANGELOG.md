@@ -2,6 +2,19 @@
 
 Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/). Versions selon [SemVer](https://semver.org/lang/fr/).
 
+## [0.6.0] - 2026-12-26
+
+### Ajouté
+
+- Lecture des vidéos dans l’aperçu, avec le son : MP4, MOV, MKV, WebM, AVI et WMV selon les codecs de Windows. Pause d’un clic, barre de lecture, flèches pour avancer ou reculer de cinq secondes, `M` pour couper le son. Ce choix est conservé.
+- Mise à jour automatique : une vérification par jour auprès de GitHub, empreinte contrôlée, installation silencieuse quand aucun aperçu n’est ouvert. Se désactive depuis la zone de notification ou avec `updates = auto, notify, off`. La version portable prévient seulement.
+- La recherche ignore les accents : « ete » trouve « été ».
+
+### Sécurité
+
+- Les vidéos sont décodées dans l’AppContainer, sans accès aux autres fichiers ni au réseau.
+- L’application contacte désormais `github.com` pour ses mises à jour, sauf réglage contraire. Elle n’envoie aucune donnée sur les fichiers ou l’utilisateur.
+
 ## [0.5.0] - 2026-12-26
 
 ### Ajouté
@@ -49,6 +62,7 @@ Première version publique.
 
 - La démonstration web ne retient plus Espace sur les boutons et les champs.
 
+[0.6.0]: https://github.com/WinstoneDev/RQuickLook/releases/tag/v0.6.0
 [0.5.0]: https://github.com/WinstoneDev/RQuickLook/releases/tag/v0.5.0
 [0.4.0]: https://github.com/WinstoneDev/RQuickLook/releases/tag/v0.4.0
 [0.3.0]: https://github.com/WinstoneDev/RQuickLook/releases/tag/v0.3.0

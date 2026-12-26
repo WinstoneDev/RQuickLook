@@ -15,6 +15,23 @@ Direct2D en mode logiciel, mesuré contre le mode matériel (mémoire privée, �
 
 La fluidité du zoom sur de très grands écrans n’a pas été comparée. Une constante dans `paint.rs` suffit pour changer.
 
+Une vidéo fait exception et passe par la carte graphique. Mesures à 60 images/s, vidéo 1400 × 756, part d’un cœur pour l’hôte :
+
+| Fenêtre | Logiciel | Matériel |
+| --- | --- | --- |
+| Taille réelle | 28 % | 15 % |
+| Plein écran | 144 % | 12 % |
+
+Coût : environ 40 Mio et 250 ms à l’ouverture.
+
+## Vidéo par Media Foundation
+
+**Choix** : `IMFMediaEngine` dans l’AppContainer, images copiées dans une mémoire partagée. **Raisons** : codecs et synchronisation du son fournis par Windows, aucun décodeur à livrer, et un fichier hostile reste confiné. **Coût** : une copie par image ; `mfplat.dll` manque aux éditions N, d’où son chargement différé. **Écarté** : partager une texture entre les deux processus, plus rapide mais ouvrant au processus isolé un accès au pilote graphique de l’hôte.
+
+## Mise à jour automatique
+
+L’adresse `releases/latest` redirige vers la version : ni API, ni jeton, ni JSON. WinHTTP évite une pile réseau embarquée. L’installateur Inno Setup déjà testé fait le remplacement et rouvre l’application, même après un échec. Une version tentée n’est pas reproposée avant trois jours, sinon un échec tournerait en boucle. **Limite assumée** : sans certificat, la confiance repose sur HTTPS et le compte GitHub du projet.
+
 ## Un processus par décodage
 
 Un processus neuf coûte environ 20 ms et ne garde aucun état d’un fichier à l’autre. Un processus conservé serait plus rapide mais un fichier hostile pourrait influencer le suivant.

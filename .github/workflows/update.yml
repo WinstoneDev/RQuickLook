@@ -1,0 +1,50 @@
+# Essai réel, à lancer après une publication : une copie ancienne doit se mettre à jour
+# seule vers la dernière version publiée.
+name: Mise à jour automatique
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  update:
+    name: Ancienne version vers la dernière
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+      - name: Se faire passer pour la version 0.0.1
+        run: |
+          $old = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version = "([^"]+)"').Groups[1].Value
+          foreach ($file in 'Cargo.toml', 'Cargo.lock') {
+            $text = Get-Content $file -Raw
+            $pattern = "(name = ""rquicklook""\r?\nversion = )""$([regex]::Escape($old))"""
+            Set-Content $file ([regex]::Replace($text, $pattern, '$1"0.0.1"')) -NoNewline
+          }
+      - run: cargo build --release --locked --bin rquicklook-host
+      - name: Installer la dernière version, puis y remettre l'ancien programme
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download --pattern '*setup-x64.exe' --dir setup
+          $setup = (Get-Item setup/*.exe).FullName
+          $process = Start-Process $setup '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -PassThru -Wait
+          if ($process.ExitCode) { throw "setup : code $($process.ExitCode)" }
+          $exe = "$env:LOCALAPPDATA\Programs\RQuickLook\RQuickLook.exe"
+          $wanted = (Get-FileHash $exe).Hash
+          Copy-Item target/release/rquicklook-host.exe $exe -Force
+          if ((Get-FileHash $exe).Hash -eq $wanted) { throw 'Ancienne version non installée' }
+          $old = Start-Process $exe -PassThru
+          $null = $old.Handle
+          for ($i = 0; $i -lt 60 -and (Get-FileHash $exe -ErrorAction SilentlyContinue).Hash -ne $wanted; $i++) {
+            Start-Sleep 5
+          }
+          if ((Get-FileHash $exe).Hash -ne $wanted) { throw 'Aucune mise à jour en cinq minutes' }
+          "Mise à jour après environ $($i * 5) s"
+          Start-Sleep 5
+          if (-not $old.HasExited) { throw 'Ancienne instance encore ouverte' }
+          $new = Get-Process RQuickLook | Where-Object Path -eq $exe
+          if (@($new).Count -ne 1) { throw 'Application non rouverte' }
+          Get-Content "$env:APPDATA\RQuickLook\update.txt"

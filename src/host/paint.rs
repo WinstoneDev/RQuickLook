@@ -154,6 +154,7 @@ struct Target {
     selected: ID2D1SolidColorBrush,
     size: (u32, u32),
     palette: Palette,
+    moving: bool,
 }
 
 pub struct Painter {
@@ -162,6 +163,8 @@ pub struct Painter {
     write: IDWriteFactory,
     fonts: Option<Fonts>,
     target: Option<Target>,
+    /// Contenu animé : dessiner par la carte graphique.
+    pub moving: bool,
 }
 
 /// Toutes les coordonnées sont en pixels physiques ; `scale` convertit les tailles.
@@ -175,6 +178,7 @@ impl Painter {
                 write: DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?,
                 fonts: None,
                 target: None,
+                moving: false,
             })
         }
     }
@@ -325,7 +329,7 @@ impl Painter {
                 height: size.1,
             };
             if let Some(t) = &mut self.target {
-                if t.palette == palette {
+                if t.palette == palette && t.moving == self.moving {
                     if t.size != size {
                         t.target.Resize(&pixels)?;
                         t.size = size;
@@ -337,8 +341,14 @@ impl Painter {
             let target = self.factory.CreateHwndRenderTarget(
                 &D2D1_RENDER_TARGET_PROPERTIES {
                     // Rendu logiciel : quelques Mio au lieu du pilote 3D complet, et
-                    // aucune latence de création. Mesures dans docs/DECISIONS.md.
-                    r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                    // aucune latence de création. Une vidéo en plein écran coûterait alors
+                    // plus d'un cœur : DEFAULT prend la carte graphique si elle convient.
+                    // Mesures dans docs/DECISIONS.md.
+                    r#type: if self.moving {
+                        D2D1_RENDER_TARGET_TYPE_DEFAULT
+                    } else {
+                        D2D1_RENDER_TARGET_TYPE_SOFTWARE
+                    },
                     dpiX: 96.0,
                     dpiY: 96.0,
                     ..Default::default()
@@ -363,6 +373,7 @@ impl Painter {
                 selected,
                 size,
                 palette,
+                moving: self.moving,
             });
         }
         Ok(())
