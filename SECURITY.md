@@ -9,8 +9,8 @@ Aucun audit externe n’a été réalisé. Signaler une faille en privé par [ce
 Les fichiers sont compilés par GitHub Actions depuis l’étiquette publiée.
 
 ~~~powershell
-Get-FileHash .\RQuickLook-0.3.0-setup-x64.exe   # comparer à SHA256SUMS.txt
-gh attestation verify .\RQuickLook-0.3.0-setup-x64.exe --repo WinstoneDev/RQuickLook
+Get-FileHash .\RQuickLook-0.4.0-setup-x64.exe   # comparer à SHA256SUMS.txt
+gh attestation verify .\RQuickLook-0.4.0-setup-x64.exe --repo WinstoneDev/RQuickLook
 ~~~
 
 ## Ce qui est en place

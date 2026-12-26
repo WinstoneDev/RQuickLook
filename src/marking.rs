@@ -31,9 +31,17 @@ impl Mark {
 
     pub fn all(text: &str) -> Self {
         Self {
-            unit: Unit::Char,
             origin: 0..0,
-            range: 0..text.len(),
+            ..Self::exactly(0..text.len())
+        }
+    }
+
+    /// Étendue déjà connue, par exemple une occurrence trouvée.
+    pub fn exactly(range: Range<usize>) -> Self {
+        Self {
+            unit: Unit::Char,
+            origin: range.clone(),
+            range,
         }
     }
 

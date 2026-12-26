@@ -13,6 +13,7 @@ use rquicklook::layout::{human_size, window_rect};
 use rquicklook::marking::Unit;
 use rquicklook::preview::{Kind, Payload, Preview, PreviewError, Request};
 use rquicklook::provider::{Budget, CancelToken, Engine};
+use rquicklook::search::{Search, MAX_QUERY};
 use rquicklook::selection::{Generation, Monitor, Rect, Selection, SelectionSource, WindowId};
 use rquicklook::session::{Effect, Event, Phase, Session};
 use std::cell::RefCell;
@@ -100,6 +101,10 @@ enum Action {
     Theme,
     Wrap,
     Copy,
+    Find,
+    FindPrevious,
+    FindNext,
+    FindClose,
     ZoomIn,
     ZoomOut,
     Rotate,
@@ -153,7 +158,9 @@ struct App {
     drag: Option<Drag>,
     /// Heure et lieu du dernier double-clic, pour reconnaître le troisième.
     double_click: Option<(Instant, (f32, f32))>,
-    copied: bool,
+    /// Résultat de la dernière copie, affiché un instant sur le bouton.
+    copied: Option<bool>,
+    high_surrogate: Option<u16>,
     config: Config,
     config_path: PathBuf,
     /// L'utilisateur a déplacé la fenêtre : ne plus la recentrer.
@@ -306,7 +313,8 @@ impl App {
             focus: None,
             drag: None,
             double_click: None,
-            copied: false,
+            copied: None,
+            high_surrogate: None,
             config,
             config_path,
             placed: false,
@@ -617,7 +625,7 @@ impl App {
         self.focus = None;
         self.drag = None;
         self.double_click = None;
-        self.copied = false;
+        self.copied = None;
         self.pressed_at = None;
         self.painter.release();
     }
@@ -788,6 +796,27 @@ impl App {
                 self.save_config();
             }
             Action::Copy => self.copy(),
+            Action::Find => {
+                if let Content::Text(t) = &mut self.content {
+                    if t.search.is_none() {
+                        t.open_search();
+                        accessibility::notify(self.window, "Rechercher");
+                    }
+                    t.replace_query = true;
+                }
+            }
+            Action::FindPrevious | Action::FindNext => {
+                if let Content::Text(t) = &mut self.content {
+                    t.step_search(action == Action::FindNext);
+                }
+                self.announce_search();
+            }
+            Action::FindClose => {
+                if let Content::Text(t) = &mut self.content {
+                    t.search = None;
+                }
+                self.focus = None;
+            }
             Action::ZoomIn => self.zoom(1.25, (0.0, 0.0)),
             Action::ZoomOut => self.zoom(0.8, (0.0, 0.0)),
             Action::Rotate => {
@@ -815,12 +844,67 @@ impl App {
         self.redraw();
     }
 
+    fn search(&self) -> Option<&Search> {
+        match &self.content {
+            Content::Text(t) => t.search.as_ref(),
+            _ => None,
+        }
+    }
+
+    fn announce_search(&self) {
+        if let Some(search) = self.search() {
+            accessibility::notify(self.window, &search.label());
+        }
+    }
+
+    /// Texte tapé dans la barre de recherche.
+    fn type_query(&mut self, c: char) {
+        let replace = matches!(&self.content, Content::Text(t) if t.replace_query);
+        let mut query = match self.search() {
+            Some(search) if !replace => search.query().to_string(),
+            _ => String::new(),
+        };
+        match c {
+            '\u{8}' => {
+                query.pop();
+            }
+            // Ctrl + Retour arrière : effacer le dernier mot.
+            '\u{7F}' => {
+                let kept = query.trim_end().rfind(' ').map_or(0, |i| i + 1);
+                query.truncate(kept);
+            }
+            c if c.is_control() || query.chars().count() >= MAX_QUERY => return,
+            c => query.push(c),
+        }
+        self.focus = None;
+        if let Content::Text(t) = &mut self.content {
+            t.search_for(query);
+        }
+        self.announce_search();
+        self.redraw();
+    }
+
+    /// Barre de recherche, sous l'en-tête à droite.
+    fn find_bar(&self) -> Option<Area> {
+        self.search()?;
+        let s = self.scale();
+        let (width, _) = self.client();
+        let right = width - 18.0 * s;
+        let top = (HEADER + 8.0) * s;
+        Some(area(
+            (right - 380.0 * s).max(8.0 * s),
+            top,
+            right,
+            top + 44.0 * s,
+        ))
+    }
+
     fn copy(&mut self) {
         let Content::Text(t) = &self.content else {
             return;
         };
         let done = clipboard::copy(self.window, t.to_copy()).is_ok();
-        self.copied = done;
+        self.copied = Some(done);
         accessibility::notify(
             self.window,
             if done {
@@ -829,10 +913,8 @@ impl App {
                 "Copie impossible"
             },
         );
-        if done {
-            // SAFETY : minuteur de notre fenêtre.
-            unsafe { SetTimer(Some(self.window), TIMER_COPIED, COPIED_MS, None) };
-        }
+        // SAFETY : minuteur de notre fenêtre.
+        unsafe { SetTimer(Some(self.window), TIMER_COPIED, COPIED_MS, None) };
         self.redraw();
     }
 
@@ -911,6 +993,36 @@ impl App {
             self.cycle_focus(pressed.shift);
             return true;
         }
+        let text = matches!(self.content, Content::Text(_));
+        if text && (key == VK_F3 || key == VK_F && pressed.ctrl && !pressed.alt) {
+            let step = if pressed.shift {
+                Action::FindPrevious
+            } else {
+                Action::FindNext
+            };
+            let open = self.search().is_some() && key == VK_F3;
+            self.act(if open { step } else { Action::Find });
+            return true;
+        }
+        if self.search().is_some() && self.focus.is_none() {
+            match key {
+                VK_ESCAPE => {
+                    self.act(Action::FindClose);
+                    return true;
+                }
+                VK_RETURN => {
+                    self.act(if pressed.shift {
+                        Action::FindPrevious
+                    } else {
+                        Action::FindNext
+                    });
+                    return true;
+                }
+                // Ces touches écrivent dans la barre : voir `character`.
+                VK_SPACE => return true,
+                _ => {}
+            }
+        }
         if matches!(key, VK_RETURN | VK_SPACE) {
             if let Some(action) = self.focus {
                 self.act(action);
@@ -984,6 +1096,13 @@ impl App {
 
     /// Commandes désignées par leur caractère, donc indépendantes de la disposition.
     fn character(&mut self, c: char) {
+        if self.search().is_some() {
+            // Espace vient d'actionner le bouton choisi avec Tab.
+            if !(c == ' ' && self.focus.is_some()) {
+                self.type_query(c);
+            }
+            return;
+        }
         let bitmap = matches!(self.content, Content::Bitmap(_));
         match c.to_ascii_lowercase() {
             '+' | '=' if bitmap => self.act(Action::ZoomIn),
@@ -1122,6 +1241,7 @@ impl App {
         matches!(self.content, Content::Text(_))
             && inside(&text, x, y)
             && self.button_at(x, y).is_none()
+            && !self.find_bar().is_some_and(|bar| inside(&bar, x, y))
     }
 
     fn mouse_down(&mut self, x: f32, y: f32, double: bool, shift: bool) {
@@ -1266,11 +1386,13 @@ impl App {
         match &self.content {
             Content::Text(_) => {
                 add(Action::Wrap, "\u{E751}", "Retour à la ligne (W)", true);
-                if self.copied {
-                    add(Action::Copy, "\u{E73E}", "Copié", true);
-                } else {
-                    add(Action::Copy, "\u{E8C8}", "Copier (Ctrl+C)", true);
-                }
+                let (glyph, label) = match self.copied {
+                    None => ("\u{E8C8}", "Copier (Ctrl+C)"),
+                    Some(true) => ("\u{E73E}", "Copié"),
+                    Some(false) => ("\u{E7BA}", "Copie impossible : presse-papiers occupé"),
+                };
+                add(Action::Copy, glyph, label, true);
+                add(Action::Find, "\u{E721}", "Rechercher (Ctrl+F)", true);
             }
             Content::Bitmap(b) => {
                 add(Action::Rotate, "\u{E7AD}", "Pivoter (R)", true);
@@ -1327,6 +1449,37 @@ impl App {
                 },
             );
         }
+        if let Some(bar) = self.find_bar() {
+            let any = self.search().is_some_and(|s| !s.hits().is_empty());
+            let size = 32.0 * s;
+            let top = (bar.top + bar.bottom - size) / 2.0;
+            for (place, action, glyph, label, enabled) in [
+                (
+                    3.0,
+                    Action::FindPrevious,
+                    "\u{E70E}",
+                    "Précédent (Maj+F3)",
+                    any,
+                ),
+                (2.0, Action::FindNext, "\u{E70D}", "Suivant (F3)", any),
+                (
+                    1.0,
+                    Action::FindClose,
+                    "\u{E8BB}",
+                    "Fermer la recherche (Échap)",
+                    true,
+                ),
+            ] {
+                let left = bar.right - 6.0 * s - place * size;
+                buttons.push(Button {
+                    action,
+                    rect: area(left, top, left + size, top + size),
+                    glyph,
+                    label,
+                    enabled,
+                });
+            }
+        }
         self.buttons = buttons;
         if self
             .focus
@@ -1341,6 +1494,11 @@ impl App {
         let pages = self.arrange();
         let view = self.view();
         let (scale, palette, wrap) = (self.scale(), self.palette, self.config.wrap);
+        let find = self.find_bar().zip(self.search().map(|s| {
+            let missing = s.hits().is_empty() && !s.query().is_empty();
+            (s.query().to_string(), s.label(), missing)
+        }));
+        let replace = matches!(&self.content, Content::Text(t) if t.replace_query);
         let Self {
             painter,
             content,
@@ -1364,6 +1522,9 @@ impl App {
                 c.fill(bar, palette.header);
                 let text = "Extrait : la suite du contenu n’est pas affichée.";
                 c.text(text, bar, Style::Small, Align::Center, palette.muted);
+            }
+            if let Some((bar, (query, label, missing))) = &find {
+                draw_find(c, *bar, (query, replace), label, *missing);
             }
             for button in buttons.iter() {
                 let hovered = *hover == Some(button.action);
@@ -1413,7 +1574,7 @@ fn draw_header(
     // Les boutons de l'en-tête bornent le titre à droite.
     let right = buttons
         .iter()
-        .filter(|b| !b.glyph.is_empty())
+        .filter(|b| !b.glyph.is_empty() && b.rect.top < edge)
         .map(|b| b.rect.left)
         .fold(w, f32::min)
         - 10.0 * s;
@@ -1474,7 +1635,7 @@ fn draw_hint(c: &Canvas, button: &Button) {
     let width = c.measure(button.label, Style::Small) + 20.0 * s;
     let middle = (button.rect.left + button.rect.right) / 2.0;
     let left = (middle - width / 2.0).min(w - width - 6.0 * s).max(0.0);
-    let top = HEADER * s + 6.0 * s;
+    let top = button.rect.bottom.max(HEADER * s) + 6.0 * s;
     let rect = area(left, top, left + width, top + 26.0 * s);
     c.round(rect, 6.0 * s, c.palette.header);
     c.outline(rect, 6.0 * s, s, c.palette.line);
@@ -1485,6 +1646,51 @@ fn draw_hint(c: &Canvas, button: &Button) {
         Align::Center,
         c.palette.text,
     );
+}
+
+/// `query` : texte cherché, et vrai si la prochaine frappe le remplace.
+fn draw_find(c: &Canvas, bar: Area, query: (&str, bool), label: &str, missing: bool) {
+    let (query, replace) = query;
+    let s = c.scale;
+    let p = &c.palette;
+    c.round(bar, 8.0 * s, p.header);
+    c.outline(bar, 8.0 * s, s, p.line);
+    let line = |left: f32, right: f32| area(left, bar.top, right, bar.bottom);
+    let buttons = bar.right - (6.0 + 3.0 * 32.0) * s;
+    let count = c.measure(label, Style::Small) + 12.0 * s;
+    let color = if missing { p.accent } else { p.muted };
+    let counter = line(buttons - count, buttons - 4.0 * s);
+    c.text(label, counter, Style::Small, Align::Right, color);
+    let left = bar.left + 14.0 * s;
+    let right = buttons - count - 8.0 * s;
+    // Une requête trop large montre sa fin : c'est là qu'on écrit.
+    let mut shown = query;
+    while c.measure(shown, Style::Body) > right - left && !shown.is_empty() {
+        let mut chars = shown.chars();
+        chars.next();
+        shown = chars.as_str();
+    }
+    let caret = left + c.measure(shown, Style::Body) + s;
+    if query.is_empty() {
+        let hint = line(left + 6.0 * s, right);
+        c.text("Rechercher", hint, Style::Body, Align::Left, p.muted);
+    } else {
+        let field = line(left, right + 4.0 * s);
+        let mut color = p.text;
+        if replace {
+            let (top, bottom) = (bar.top + 11.0 * s, bar.bottom - 11.0 * s);
+            c.fill(area(left - s, top, caret, bottom), p.selection);
+            color = p.selected_text;
+        }
+        c.text(shown, field, Style::Body, Align::Left, color);
+    }
+    let caret = area(
+        caret,
+        bar.top + 12.0 * s,
+        caret + 1.5 * s,
+        bar.bottom - 12.0 * s,
+    );
+    c.fill(caret, p.accent);
 }
 
 fn describe(preview: &Preview) -> Header {
@@ -1672,7 +1878,7 @@ unsafe extern "system" fn procedure(
                 TIMER_PURGE => app.rest(),
                 TIMER_SCROLL => app.extend_selection(),
                 TIMER_COPIED => {
-                    app.copied = false;
+                    app.copied = None;
                     app.redraw();
                 }
                 TIMER_REFINE => {
@@ -1691,7 +1897,19 @@ unsafe extern "system" fn procedure(
             _ => None,
         },
         WM_CHAR => with_app(|app| {
-            if let Some(c) = char::from_u32(wparam.0 as u32) {
+            // Un émoji arrive en deux messages, une moitié de paire chacun.
+            let unit = wparam.0 as u16;
+            if (0xD800..0xDC00).contains(&unit) {
+                app.high_surrogate = Some(unit);
+                return;
+            }
+            let units = [app.high_surrogate.take().unwrap_or(unit), unit];
+            let units = if units[0] == unit {
+                &units[1..]
+            } else {
+                &units[..]
+            };
+            if let Some(Ok(c)) = char::decode_utf16(units.iter().copied()).next() {
                 app.character(c);
             }
         }),

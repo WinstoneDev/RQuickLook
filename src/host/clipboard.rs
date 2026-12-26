@@ -36,11 +36,11 @@ pub fn copy(window: HWND, text: &str) -> Result<()> {
 
 /// Un autre programme (historique, bureau à distance) peut le tenir un instant.
 unsafe fn open(window: HWND) -> Result<()> {
-    for _ in 0..5 {
+    for _ in 0..10 {
         if OpenClipboard(Some(window)).is_ok() {
             return Ok(());
         }
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        std::thread::sleep(std::time::Duration::from_millis(20));
     }
     OpenClipboard(Some(window))
 }

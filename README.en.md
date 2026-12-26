@@ -27,6 +27,6 @@ Built and tried on Windows 11. The installer accepts Windows 10 (1809 or later),
 | Arrows | Select another file in Explorer, the preview follows |
 | Esc | Close and return the focus |
 
-Click the preview for more: `+` `-` `0` zoom, `R` rotate, `W` wrap lines, `T` theme. In text files, select with the mouse or Ctrl+A and copy with Ctrl+C.
+Click the preview for more: `+` `-` `0` zoom, `R` rotate, `W` wrap lines, `T` theme. In text files, select with the mouse or Ctrl+A and copy with Ctrl+C. Ctrl+F searches, F3 goes to the next match.
 
 Documentation is in French. Issues are welcome in English. [MIT license](LICENSE).

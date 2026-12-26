@@ -2,7 +2,8 @@
 
 ## Fonctions
 
-- Pas de recherche dans le texte. La sélection se fait à la souris ou avec Ctrl+A, pas avec Maj + flèches.
+- La recherche ignore la casse mais pas les accents, et porte sur l’extrait affiché. Coller dans la barre n’est pas possible : le presse-papiers n’est jamais lu.
+- La sélection se fait à la souris ou avec Ctrl+A, pas avec Maj + flèches.
 - Le texte d’un PDF ne peut pas être sélectionné.
 - Une rangée est dessinée et sélectionnable jusqu’à 4096 octets. Ctrl+A copie bien toute la ligne.
 - GIF : première image seulement. Les profils de couleur ICC sont ignorés.
@@ -24,6 +25,5 @@ Les limites de sécurité sont dans [SECURITY.md](../SECURITY.md).
 ## Suite prévue
 
 1. Valider le second écran à 150 % (matériel nécessaire).
-2. Recherche dans le texte (Ctrl+F).
-3. Première ouverture à froid : une seule mesure, 175 ms.
-4. Signature de l’exécutable (certificat nécessaire).
+2. Première ouverture à froid : une seule mesure, 175 ms.
+3. Signature de l’exécutable (certificat nécessaire).

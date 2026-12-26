@@ -1,8 +1,9 @@
 //! Contenu affiché : ce que devient une charge utile une fois prête à dessiner.
 use crate::paint::{area, Align, Area, Canvas, Image, Painter, Style};
-use rquicklook::layout::{human_size, TextLayout, Viewport};
+use rquicklook::layout::{columns, human_size, TextLayout, Viewport};
 use rquicklook::marking::{Mark, Unit};
 use rquicklook::preview::{Bitmap, Info, Kind, Listing, Payload, Preview, TextPayload};
+use rquicklook::search::{Search, MAX_QUERY};
 use windows::core::Result;
 
 /// Marges intérieures, en unités indépendantes de l'écran.
@@ -32,6 +33,12 @@ pub struct TextView {
     scroll: f32,
     shift: f32,
     mark: Option<Mark>,
+    /// Recherche ouverte.
+    pub search: Option<Search>,
+    /// La requête vient de la sélection : la prochaine frappe la remplace.
+    pub replace_query: bool,
+    /// Rangées et colonnes visibles au dernier dessin.
+    page: (f32, f32),
     /// Coin haut gauche du texte au dernier dessin.
     origin: (f32, f32),
 }
@@ -76,6 +83,9 @@ impl Content {
                 scroll: 0.0,
                 shift: 0.0,
                 mark: None,
+                search: None,
+                replace_query: false,
+                page: (0.0, 0.0),
                 origin: (0.0, 0.0),
             }),
             Payload::Bitmap(b) => Self::Bitmap(BitmapView {
@@ -314,6 +324,69 @@ impl TextView {
         }
     }
 
+    /// Ouvre la recherche, avec la sélection comme requête si elle tient sur une ligne.
+    pub fn open_search(&mut self) {
+        let range = self.mark.as_ref().map(Mark::range).unwrap_or_default();
+        let picked = &self.payload.text[range];
+        let usable = !picked.contains('\n') && picked.chars().count() <= MAX_QUERY;
+        let query = if usable { picked } else { "" }.to_string();
+        self.search = Some(Search::default());
+        self.search_for(query);
+        self.replace_query = true;
+    }
+
+    pub fn search_for(&mut self, query: String) {
+        let Some(search) = &mut self.search else {
+            return;
+        };
+        // Repartir de l'occurrence affichée, sinon du haut de l'écran.
+        let top = self.layout.rows.get(self.scroll.ceil() as usize);
+        let from = match self.mark.as_ref().map(Mark::range) {
+            Some(range) if !range.is_empty() => range.start,
+            _ => top.map_or(0, |r| r.start as usize),
+        };
+        search.set(&self.payload.text, query, from);
+        self.replace_query = false;
+        self.show_hit();
+    }
+
+    pub fn step_search(&mut self, forward: bool) {
+        if let Some(search) = &mut self.search {
+            search.step(forward);
+            self.show_hit();
+        }
+    }
+
+    /// Sélectionne l'occurrence courante et l'amène à l'écran.
+    fn show_hit(&mut self) {
+        let hit = self.search.as_ref().and_then(Search::current);
+        self.mark = hit.clone().map(Mark::exactly);
+        let Some(hit) = hit else { return };
+        let row = self
+            .layout
+            .rows
+            .partition_point(|r| r.start as usize <= hit.start)
+            .saturating_sub(1);
+        let (rows, wide) = self.page;
+        // Les premières rangées passent sous la barre de recherche.
+        let hidden = 3.0_f32.min(self.scroll);
+        let at = row as f32;
+        if at < self.scroll + hidden || at + 1.0 > self.scroll + rows {
+            self.scroll = (at - rows / 3.0).max(0.0);
+        }
+        if let Some(row) = self.layout.rows.get(row) {
+            let width = |from: usize, to: usize, start: usize| {
+                let text = &self.payload.text[from..to];
+                text.chars().fold(start, |at, c| at + columns(c, at))
+            };
+            let left = width(row.start as usize, hit.start, 0);
+            let right = width(hit.start, hit.end.min(row.end as usize), left);
+            if (left as f32) < self.shift || right as f32 > self.shift + wide {
+                self.shift = (left as f32 - wide / 3.0).max(0.0);
+            }
+        }
+    }
+
     pub fn mark_all(&mut self) {
         self.mark = Some(Mark::all(&self.payload.text));
     }
@@ -359,6 +432,7 @@ impl TextView {
         let visible = (view.bottom - view.top - 2.0 * PADDING * s) / ch;
         let max = (self.layout.rows.len() as f32 - visible).max(0.0);
         self.scroll = self.scroll.clamp(0.0, max);
+        self.page = (visible, (right - left) / cw);
         let first = self.scroll as usize;
         let offset = (self.scroll.fract() * ch).round();
         let text_area = area(left, view.top, view.right - 12.0 * s, view.bottom);
@@ -378,7 +452,15 @@ impl TextView {
             let line_ends = self.payload.text.as_bytes().get(end) == Some(&b'\n');
             let through = line_ends && marked.start <= end && marked.end > end;
             let at = (left - (self.shift * cw).round(), y);
-            c.clip(text_area, || c.code(text, &spans, at, part, through))?;
+            let found: Vec<_> = self
+                .search
+                .iter()
+                .flat_map(|s| s.within(start, end))
+                .map(|h| h.start.max(start) - start..h.end.min(end) - start)
+                .collect();
+            c.clip(text_area, || {
+                c.code(text, &spans, at, part, through, &found)
+            })?;
         }
         Ok(())
     }

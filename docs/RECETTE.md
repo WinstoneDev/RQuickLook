@@ -23,6 +23,7 @@ Automatisés par `cargo test --locked` :
 - [x] Fichier du bureau. Fermeture de l’Explorateur pendant l’aperçu.
 - [x] Raccourci personnalisé. Dossier exclu.
 - [x] Texte : glisser, double-clic, triple-clic, Maj + clic, défilement automatique, Ctrl+A et Ctrl+C.
+- [x] Ctrl+F : casse, espaces, retour arrière, émoji, aucun résultat, F3. Échap ferme la barre, puis l’aperçu.
 - [x] Dans le conteneur : PNG, JPEG, BMP, GIF, TIFF, WebP, HEIC, AVIF et PDF.
 - [ ] Second écran à 150 % : centrage et netteté.
 - [ ] Contraste élevé et lecteur d’écran réel.

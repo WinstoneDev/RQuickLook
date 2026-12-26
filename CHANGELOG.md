@@ -2,6 +2,13 @@
 
 Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/). Versions selon [SemVer](https://semver.org/lang/fr/).
 
+## [0.4.0] - 2026-12-26
+
+### Ajouté
+
+- Recherche dans les textes avec Ctrl+F ou la loupe : résultats encadrés, compteur, F3 et Maj+F3 pour passer de l’un à l’autre. La sélection sert de requête.
+- Le bouton Copier signale un presse-papiers occupé par un autre programme.
+
 ## [0.3.0] - 2026-12-26
 
 ### Ajouté
@@ -36,6 +43,7 @@ Première version publique.
 
 - La démonstration web ne retient plus Espace sur les boutons et les champs.
 
+[0.4.0]: https://github.com/WinstoneDev/RQuickLook/releases/tag/v0.4.0
 [0.3.0]: https://github.com/WinstoneDev/RQuickLook/releases/tag/v0.3.0
 [0.2.1]: https://github.com/WinstoneDev/RQuickLook/releases/tag/v0.2.1
 [0.2.0]: https://github.com/WinstoneDev/RQuickLook/releases/tag/v0.2.0

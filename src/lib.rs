@@ -10,6 +10,7 @@ pub mod layout;
 pub mod marking;
 pub mod preview;
 pub mod provider;
+pub mod search;
 pub mod selection;
 pub mod session;
 pub mod sniff;

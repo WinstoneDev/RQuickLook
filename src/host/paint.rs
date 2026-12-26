@@ -45,8 +45,8 @@ pub struct Palette {
     pub muted: Color,
     pub accent: Color,
     pub hover: Color,
-    selection: Color,
-    selected_text: Color,
+    pub selection: Color,
+    pub selected_text: Color,
     tokens: [Color; 5],
 }
 
@@ -465,6 +465,7 @@ impl Canvas<'_> {
     /// Rangée de code colorée, dont le coin haut gauche est `at`.
     ///
     /// `marked` : partie sélectionnée. `through` : la sélection continue à la ligne suivante.
+    /// `found` : occurrences d'une recherche, encadrées pour garder les couleurs lisibles.
     pub fn code(
         &self,
         text: &str,
@@ -472,6 +473,7 @@ impl Canvas<'_> {
         at: (f32, f32),
         marked: Range<usize>,
         through: bool,
+        found: &[Range<usize>],
     ) -> Result<()> {
         let text = drawable(text);
         let layout = mono_layout(self.write, self.fonts, text)?;
@@ -502,10 +504,21 @@ impl Canvas<'_> {
                     },
                 )?;
             }
-            let marked = marked.start.min(text.len())..marked.end.min(text.len());
-            if !marked.is_empty() {
-                let start = text[..marked.start].encode_utf16().count() as u32;
-                let length = text[marked].encode_utf16().count() as u32;
+            let units = |r: &Range<usize>| {
+                let (start, end) = (r.start.min(text.len()), r.end.min(text.len()));
+                let before = text[..start].encode_utf16().count() as u32;
+                (before, text[start..end].encode_utf16().count() as u32)
+            };
+            for (start, length) in found.iter().map(units).filter(|(_, n)| *n > 0) {
+                for box_ in boxes(&layout, start, length, at)? {
+                    let mut frame = self.row(box_.left, box_.left + box_.width, at.1);
+                    frame.top += self.scale;
+                    frame.bottom -= self.scale;
+                    self.outline(frame, 2.0 * self.scale, self.scale, self.palette.accent);
+                }
+            }
+            let (start, length) = units(&marked);
+            if length > 0 {
                 for box_ in boxes(&layout, start, length, at)? {
                     self.fill(
                         self.row(box_.left, box_.left + box_.width, at.1),
