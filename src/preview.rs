@@ -14,6 +14,8 @@ pub enum Kind {
     Pdf,
     Archive,
     Folder,
+    /// Vidéo en cours de lecture dans le processus isolé.
+    Video,
     /// Vignette fournie par Windows (vidéo, document Office…).
     Thumbnail,
     Binary,
@@ -44,6 +46,8 @@ pub enum Payload {
     Text(TextPayload),
     Bitmap(Bitmap),
     Listing(Listing),
+    /// Dimensions d'origine. Les images arrivent par `playback`.
+    Video((u32, u32)),
     /// Fiche informative : une phrase et des paires libellé / valeur.
     Info(Info),
 }
@@ -127,6 +131,7 @@ impl Payload {
                 .iter()
                 .map(|e| e.name.capacity() + size_of::<Entry>())
                 .sum(),
+            Self::Video(_) => 0,
             Self::Info(i) => i.message.len() + i.rows.len() * 64,
         }
     }

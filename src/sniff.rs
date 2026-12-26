@@ -37,6 +37,18 @@ impl Format {
         )
     }
 
+    /// Extension canonique d'une vidéo, d'après le contenu et non le nom du fichier.
+    pub fn video(self) -> Option<&'static str> {
+        match self {
+            Self::Named("Vidéo MP4", _) => Some("mp4"),
+            Self::Named("Vidéo QuickTime", _) => Some("mov"),
+            Self::Named("Vidéo Matroska", _) => Some("mkv"),
+            Self::Named("Vidéo AVI", _) => Some("avi"),
+            Self::Named("Vidéo Windows Media", _) => Some("wmv"),
+            _ => None,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Png => tr("Image PNG", "PNG image"),
@@ -76,6 +88,11 @@ pub fn detect(head: &[u8]) -> Format {
         (b"fLaC", "Audio FLAC", "FLAC audio"),
         (b"OggS", "Média Ogg", "Ogg media"),
         (b"\x1A\x45\xDF\xA3", "Vidéo Matroska", "Matroska video"),
+        (
+            b"\x30\x26\xB2\x75\x8E\x66\xCF\x11",
+            "Vidéo Windows Media",
+            "Windows Media video",
+        ),
         (b"SQLite format 3\0", "Base SQLite", "SQLite database"),
         (b"wOFF", "Police web", "Web font"),
         (b"wOF2", "Police web", "Web font"),

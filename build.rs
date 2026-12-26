@@ -2,6 +2,13 @@
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=assets");
+    // Absentes des éditions N de Windows : ne les chercher qu'au moment de lire une vidéo.
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        for dll in ["mfplat.dll", "d3d11.dll"] {
+            println!("cargo:rustc-link-arg-bin=rquicklook-host=/DELAYLOAD:{dll}");
+        }
+        println!("cargo:rustc-link-arg-bin=rquicklook-host=delayimp.lib");
+    }
     #[cfg(windows)]
     if std::env::var_os("CARGO_CFG_WINDOWS").is_some() {
         let mut resource = winresource::WindowsResource::new();

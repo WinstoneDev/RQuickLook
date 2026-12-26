@@ -24,6 +24,59 @@ const PDF: &[u8] = b"%PDF-1.4
 trailer<</Size 4/Root 1 0 R>>
 %%EOF";
 
+/// AVI non compressé : dix images grises de 16 × 16 en une seconde.
+fn tiny_video() -> Vec<u8> {
+    const FRAME: u32 = 16 * 16 * 3;
+    fn chunk(name: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = name.to_vec();
+        out.extend((body.len() as u32).to_le_bytes());
+        out.extend(body);
+        out
+    }
+    let words = |v: &[u32]| v.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+    let main = words(&[100_000, 0, 0, 0x10, 10, 0, 1, FRAME, 16, 16, 0, 0, 0, 0]);
+    let mut stream = b"vidsDIB ".to_vec();
+    stream.extend(words(&[
+        0,
+        0,
+        0,
+        1,
+        10,
+        0,
+        10,
+        FRAME,
+        u32::MAX,
+        0,
+        0,
+        0x10_0010,
+    ]));
+    let format = words(&[40, 16, 16, 0x18_0001, 0, FRAME, 0, 0, 0, 0]);
+    let track = [
+        b"strl".to_vec(),
+        chunk(b"strh", &stream),
+        chunk(b"strf", &format),
+    ]
+    .concat();
+    let header = [
+        b"hdrl".to_vec(),
+        chunk(b"avih", &main),
+        chunk(b"LIST", &track),
+    ]
+    .concat();
+    let frame = chunk(b"00db", &[128; FRAME as usize]);
+    let index: Vec<u8> = (0..10)
+        .flat_map(|i| [b"00db".to_vec(), words(&[16, 4 + i * (FRAME + 8), FRAME])].concat())
+        .collect();
+    let body = [
+        b"AVI ".to_vec(),
+        chunk(b"LIST", &header),
+        chunk(b"LIST", &[b"movi".to_vec(), frame.repeat(10)].concat()),
+        chunk(b"idx1", &index),
+    ]
+    .concat();
+    chunk(b"RIFF", &body)
+}
+
 pub fn main() -> i32 {
     match run() {
         Ok(report) => {
@@ -67,7 +120,7 @@ fn checks(folder: &Path) -> std::io::Result<String> {
             max_edge: 100,
             allow_download: false,
         };
-        std::io::Result::Ok(Sandbox.decode(mode, &source, &request, &budget, cancel))
+        std::io::Result::Ok(Sandbox::default().decode(mode, &source, &request, &budget, cancel))
     };
     let mut report = String::new();
     let start = Instant::now();
@@ -90,6 +143,32 @@ fn checks(folder: &Path) -> std::io::Result<String> {
     report += &match page {
         Ok(_) => format!("pdf: ok ({} ms)\n", elapsed.as_millis()),
         Err(e) => format!("pdf: ECHEC {e}\n"),
+    };
+
+    // Absent des éditions N de Windows : signalé, mais ce n'est pas un échec.
+    std::fs::write(&image, tiny_video())?;
+    let start = Instant::now();
+    let source = Source {
+        path: image.clone(),
+        file: std::fs::File::open(&image)?,
+        size: 0,
+        head: Vec::new(),
+        format: Format::Unknown,
+    };
+    let request = Request {
+        generation: 1,
+        path: image.clone(),
+        page: 0,
+        max_edge: 100,
+        allow_download: false,
+    };
+    let (budget, cancel) = (Budget::default(), CancelToken::default());
+    let played = Sandbox::default().play("avi", &source, &request, &budget, &cancel);
+    let elapsed = start.elapsed();
+    report += &match played {
+        Ok((16, 16)) => format!("video: ok ({} ms)\n", elapsed.as_millis()),
+        Ok(size) => format!("video: ECHEC {size:?}\n"),
+        Err(e) => format!("video: indisponible, {e}\n"),
     };
 
     let target = folder.join("interdit.txt");

@@ -9,6 +9,7 @@ pub mod keys;
 pub mod lang;
 pub mod layout;
 pub mod marking;
+pub mod playback;
 pub mod preview;
 pub mod provider;
 pub mod search;

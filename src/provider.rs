@@ -147,6 +147,19 @@ pub trait Decoder: Send + Sync {
         budget: &Budget,
         cancel: &CancelToken,
     ) -> Result<Bitmap, PreviewError>;
+
+    /// Prépare la lecture d'une vidéo, en pause sur sa première image, et renvoie ses
+    /// dimensions. Le lecteur reste chez l'implémentation, qui le remet à l'interface.
+    fn play(
+        &self,
+        _extension: &str,
+        _source: &Source,
+        _request: &Request,
+        _budget: &Budget,
+        _cancel: &CancelToken,
+    ) -> Result<(u32, u32), PreviewError> {
+        Err(PreviewError::Corrupt(String::new()))
+    }
 }
 
 struct ImageProvider(Arc<dyn Decoder>);
@@ -291,6 +304,14 @@ impl PreviewProvider for FallbackProvider {
         budget: &Budget,
         cancel: &CancelToken,
     ) -> Result<Rendered, PreviewError> {
+        if let Some(extension) = source.format.video() {
+            match self.0.play(extension, source, request, budget, cancel) {
+                Ok(size) => return Ok(Rendered::new(Kind::Video, Payload::Video(size))),
+                Err(PreviewError::Cancelled) => return Err(PreviewError::Cancelled),
+                // Codec absent : une vignette vaut mieux qu'une erreur.
+                Err(_) => {}
+            }
+        }
         let promising = matches!(source.format, Format::Named(n, _)
             if ["Vidéo", "Document", "Classeur", "Présentation", "Audio"].iter().any(|p| n.starts_with(p)));
         if promising {
@@ -454,7 +475,8 @@ impl Engine {
                 )
             })?;
         let rendered = provider.render(&mut source, request, &self.budget, cancel)?;
-        if let Some(key) = key {
+        // Un lecteur ne sert qu'une fois.
+        if let Some(key) = key.filter(|_| rendered.kind != Kind::Video) {
             self.cache().insert(key, rendered.clone());
         }
         Ok(rendered)

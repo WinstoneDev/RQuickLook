@@ -555,6 +555,46 @@ impl Canvas<'_> {
         area(left.round(), top, right.round(), top + self.fonts.cell.1)
     }
 
+    /// Copie une image de vidéo, en réutilisant `image` si elle convient.
+    ///
+    /// # Safety
+    /// `pixels` désigne `size.0 * size.1` pixels lisibles.
+    pub unsafe fn video(
+        &self,
+        image: &mut Option<Image>,
+        pixels: *const u8,
+        size: (u32, u32),
+    ) -> Result<()> {
+        if let Some(old) = image.as_ref().filter(|i| i.belongs_to(self)) {
+            let have = old.image.GetPixelSize();
+            if (have.width, have.height) == size {
+                return old.image.CopyFromMemory(None, pixels.cast(), size.0 * 4);
+            }
+        }
+        let properties = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_IGNORE,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        let pixel_size = D2D_SIZE_U {
+            width: size.0,
+            height: size.1,
+        };
+        *image = Some(Image {
+            image: self.target.target.CreateBitmap(
+                pixel_size,
+                Some(pixels.cast()),
+                size.0 * 4,
+                &properties,
+            )?,
+            target: self.target.target.as_raw() as usize,
+        });
+        Ok(())
+    }
+
     pub fn bitmap(&self, bitmap: &rquicklook::preview::Bitmap) -> Result<Image> {
         let properties = D2D1_BITMAP_PROPERTIES {
             pixelFormat: D2D1_PIXEL_FORMAT {

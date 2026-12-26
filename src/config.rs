@@ -62,6 +62,8 @@ pub struct Config {
     pub language: Language,
     pub theme: Theme,
     pub wrap: bool,
+    /// Son des vidéos.
+    pub sound: bool,
     pub cache_mb: u32,
     pub excluded: Vec<PathBuf>,
     /// Lignes d'une version future, rendues telles quelles.
@@ -75,6 +77,7 @@ impl Default for Config {
             language: Language::Auto,
             theme: Theme::Auto,
             wrap: true,
+            sound: true,
             cache_mb: 32,
             excluded: Vec::new(),
             unknown: Vec::new(),
@@ -133,6 +136,13 @@ impl Config {
                     }
                     Err(_) => false,
                 },
+                "sound" => match value.parse() {
+                    Ok(v) => {
+                        config.sound = v;
+                        true
+                    }
+                    Err(_) => false,
+                },
                 "cache_mb" => match value.parse::<u32>() {
                     Ok(v) if v <= 1024 => {
                         config.cache_mb = v;
@@ -179,6 +189,7 @@ impl Config {
         let _ = writeln!(out, "language = {}", self.language.name());
         let _ = writeln!(out, "theme = {}", self.theme.name());
         let _ = writeln!(out, "wrap = {}", self.wrap);
+        let _ = writeln!(out, "sound = {}", self.sound);
         let _ = writeln!(out, "cache_mb = {}", self.cache_mb);
         for path in &self.excluded {
             let _ = writeln!(out, "exclude = {}", path.display());

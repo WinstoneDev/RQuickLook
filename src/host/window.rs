@@ -2,9 +2,10 @@
 //!
 //! La fenêtre s'affiche sans prendre le focus : l'Explorateur garde le clavier,
 //! donc les flèches continuent d'y déplacer la sélection.
-use crate::content::{glyph, Content};
+use crate::content::{glyph, Content, VideoView};
 use crate::explorer::{self, ExplorerSource};
 use crate::paint::{area, wide, Align, Area, Canvas, Painter, Palette, Style};
+use crate::player::Player;
 use crate::sandbox::Sandbox;
 use crate::{accessibility, clipboard, install, keyboard, tray};
 use rquicklook::config::{Config, Language, Theme};
@@ -12,6 +13,7 @@ use rquicklook::keys::{KeyAction, Shortcut};
 use rquicklook::lang::{self, plural, tr, Lang};
 use rquicklook::layout::{human_size, window_rect};
 use rquicklook::marking::Unit;
+use rquicklook::playback::{clock, Command};
 use rquicklook::preview::{Kind, Payload, Preview, PreviewError, Request};
 use rquicklook::provider::{Budget, CancelToken, Engine};
 use rquicklook::search::{Search, MAX_QUERY};
@@ -50,12 +52,18 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 pub const CLASS: PCWSTR = w!("RQuickLook.Preview");
 const HEADER: f32 = 56.0;
 const NOTICE: f32 = 30.0;
+/// Barre de lecture des vidéos.
+const CONTROLS: f32 = 48.0;
+/// Saut des flèches gauche et droite, en secondes.
+const JUMP: f64 = 5.0;
 /// Des événements attendent dans la file.
 const WM_WAKE: u32 = WM_APP + 1;
 pub const WM_TRAY: u32 = WM_APP + 2;
 const WM_FOREGROUND: u32 = WM_APP + 3;
 const WM_FOLLOW: u32 = WM_APP + 4;
 const WM_SOURCE_GONE: u32 = WM_APP + 5;
+/// Le lecteur vidéo a envoyé une image ou changé d'état.
+const WM_MEDIA: u32 = WM_APP + 6;
 const TIMER_SLOW: usize = 1;
 const TIMER_FOLLOW: usize = 2;
 const TIMER_REFINE: usize = 3;
@@ -112,6 +120,8 @@ enum Action {
     PreviousPage,
     NextPage,
     Download,
+    Play,
+    Mute,
 }
 
 struct Button {
@@ -135,6 +145,8 @@ enum Drag {
     Pan((f32, f32)),
     /// Dernière position de la souris pendant une sélection de texte.
     Select((f32, f32)),
+    /// Déplacement dans une vidéo.
+    Seek,
 }
 
 struct App {
@@ -142,6 +154,9 @@ struct App {
     once: bool,
     session: Session,
     engine: Arc<Engine>,
+    sandbox: Arc<Sandbox>,
+    /// Lecteur de la vidéo sur le point d'être affichée.
+    arriving: Option<Player>,
     inbox: Receiver<Input>,
     outbox: Sender<Input>,
     shell: Sender<Query>,
@@ -244,6 +259,11 @@ fn wake() {
     post(WM_WAKE, 0);
 }
 
+/// Appelé par le fil qui écoute le lecteur vidéo.
+pub fn wake_media() {
+    post(WM_MEDIA, 0);
+}
+
 fn post(message: u32, value: isize) {
     let window = HWND(WINDOW.load(Ordering::Relaxed) as *mut _);
     // SAFETY : envoi asynchrone ; une fenêtre détruite renvoie une erreur ignorée.
@@ -288,8 +308,9 @@ impl App {
         let (config, _) = Config::load(&config_path);
         lang::set(install::language(&config));
         let (outbox, inbox) = channel();
+        let sandbox = Arc::new(Sandbox::default());
         let engine = Engine::new(
-            Arc::new(Sandbox),
+            sandbox.clone(),
             Budget::default(),
             config.cache_mb as usize * 1024 * 1024,
         );
@@ -300,6 +321,8 @@ impl App {
             once: matches!(mode, Mode::Once(_)),
             session: Session::default(),
             engine: Arc::new(engine),
+            sandbox,
+            arriving: None,
             inbox,
             shell: start_shell(window, outbox.clone()),
             outbox,
@@ -398,8 +421,16 @@ impl App {
     fn view(&self) -> Area {
         let (w, h) = self.client();
         let s = self.scale();
-        let notice = if self.truncated { NOTICE * s } else { 0.0 };
-        area(0.0, HEADER * s, w, h - notice)
+        area(0.0, HEADER * s, w, h - self.footer() * s)
+    }
+
+    /// Hauteur réservée en bas : avertissement d'extrait ou barre de lecture.
+    fn footer(&self) -> f32 {
+        match &self.content {
+            Content::Video(_) => CONTROLS,
+            _ if self.truncated => NOTICE,
+            _ => 0.0,
+        }
     }
 
     fn cell(&mut self) -> (f32, f32) {
@@ -412,7 +443,14 @@ impl App {
     fn drain(&mut self) {
         while let Ok(input) = self.inbox.try_recv() {
             match input {
-                Input::Event(event) => self.handle(event),
+                Input::Event(event) => {
+                    // Un lecteur dont la réponse arrive trop tard s'arrête ici.
+                    if let Event::Loaded { generation, .. } = &event {
+                        self.arriving = self.sandbox.take(*generation);
+                    }
+                    self.handle(event);
+                    self.arriving = None;
+                }
                 Input::Key(KeyAction::Close, _) => self.handle(Event::Close),
                 Input::Key(_, at) => {
                     self.pressed_at = Some(at);
@@ -514,6 +552,11 @@ impl App {
                         same_file = true;
                         content.inherit(&self.content, *page == shown.page);
                     }
+                    if let Some(player) = self.arriving.take() {
+                        player.send(Command::Volume(f64::from(u8::from(self.config.sound))));
+                        player.send(Command::Play);
+                        content = Content::Video(Box::new(VideoView::new(player)));
+                    }
                     self.content = content;
                 }
                 Err(error) => {
@@ -582,10 +625,10 @@ impl App {
         let cell = self.painter.cell(s).unwrap_or((8.0, 18.0));
         let most = (
             monitor.work.width() as f32 * 0.85,
-            monitor.work.height() as f32 * 0.85 - HEADER * s,
+            monitor.work.height() as f32 * 0.85 - (HEADER + self.footer()) * s,
         );
         let (w, h) = self.content.wanted(s, cell, most);
-        let notice = if self.truncated { NOTICE * s } else { 0.0 };
+        let notice = self.footer() * s;
         // Les commandes de page et de zoom doivent laisser place au titre.
         let narrowest = match &self.content {
             Content::Bitmap(b) if b.bitmap.pages > 1 => 640.0,
@@ -774,7 +817,7 @@ impl App {
                     .map(|e| e.name.as_str())
                     .collect::<Vec<_>>()
                     .join(", "),
-                Payload::Bitmap(_) => String::new(),
+                Payload::Bitmap(_) | Payload::Video(_) => String::new(),
             },
             Some(Err(e)) => e.to_string(),
             None => String::new(),
@@ -846,8 +889,82 @@ impl App {
                 }
             }
             Action::Download => self.handle(Event::AllowDownload),
+            Action::Play => {
+                if let Content::Video(v) = &self.content {
+                    let state = v.player.state();
+                    let resume = state.paused || state.ended;
+                    v.player.send(if resume {
+                        Command::Play
+                    } else {
+                        Command::Pause
+                    });
+                    let said = if resume {
+                        tr("Lecture", "Playing")
+                    } else {
+                        tr("Pause", "Paused")
+                    };
+                    accessibility::notify(self.window, said);
+                }
+            }
+            Action::Mute => {
+                self.config.sound = !self.config.sound;
+                self.save_config();
+                if let Content::Video(v) = &self.content {
+                    let volume = f64::from(u8::from(self.config.sound));
+                    v.player.send(Command::Volume(volume));
+                }
+            }
         }
         self.redraw();
+    }
+
+    /// Nouvelle image, ou arrêt du lecteur.
+    fn on_media(&mut self) {
+        let Content::Video(v) = &mut self.content else {
+            return;
+        };
+        if v.player.is_closed() {
+            self.content = Content::Failed(
+                tr(
+                    "La lecture de cette vidéo s’est interrompue.",
+                    "Playback of this video stopped.",
+                )
+                .into(),
+            );
+            self.drag = None;
+        } else {
+            v.refresh();
+        }
+        self.redraw();
+    }
+
+    /// Piste de la barre de lecture.
+    fn track(&self) -> Option<Area> {
+        let Content::Video(v) = &self.content else {
+            return None;
+        };
+        let s = self.scale();
+        let (w, h) = self.client();
+        let time = Self::time_width(v.player.state().duration) * s;
+        let mute = if v.player.state().audio { 46.0 } else { 14.0 };
+        let left = 52.0 * s + time;
+        let right = w - mute * s - time;
+        (right > left).then(|| area(left, h - CONTROLS * s, right, h))
+    }
+
+    /// Place d'une durée écrite, marges comprises.
+    fn time_width(duration: f64) -> f32 {
+        14.0 + 7.5 * clock(duration).len() as f32
+    }
+
+    fn seek_to(&mut self, x: f32) {
+        let track = self.track();
+        if let (Content::Video(v), Some(track)) = (&mut self.content, track) {
+            let share = (x - track.left) / (track.right - track.left);
+            let duration = v.player.state().duration;
+            v.seek(f64::from(share.clamp(0.0, 1.0)) * duration);
+            self.redraw();
+        }
     }
 
     fn search(&self) -> Option<&Search> {
@@ -1061,6 +1178,9 @@ impl App {
                 return true;
             }
             if key == VK_RETURN {
+                if matches!(self.content, Content::Video(_)) {
+                    self.act(Action::Play);
+                }
                 if matches!(&self.content, Content::Info(i) if i.download) {
                     self.act(Action::Download);
                 }
@@ -1103,6 +1223,21 @@ impl App {
             self.redraw();
             return true;
         }
+        if let Content::Video(v) = &mut self.content {
+            let to = match key {
+                VK_RIGHT => v.position() + JUMP,
+                VK_LEFT => v.position() - JUMP,
+                VK_HOME => 0.0,
+                VK_MEDIA_PLAY_PAUSE => {
+                    self.act(Action::Play);
+                    return true;
+                }
+                _ => return false,
+            };
+            v.seek(to);
+            self.redraw();
+            return true;
+        }
         let page = self.content.page_rows(view, cell, scale);
         let rows = match key {
             VK_DOWN => 1.0,
@@ -1142,6 +1277,8 @@ impl App {
             '0' if bitmap => self.zoom(0.0, (0.0, 0.0)),
             'r' if bitmap => self.act(Action::Rotate),
             'w' if matches!(self.content, Content::Text(_)) => self.act(Action::Wrap),
+            'k' if matches!(self.content, Content::Video(_)) => self.act(Action::Play),
+            'm' if matches!(self.content, Content::Video(_)) => self.act(Action::Mute),
             't' => self.act(Action::Theme),
             _ => {}
         }
@@ -1200,6 +1337,7 @@ impl App {
                 self.drag = Some(Drag::Pan((x, y)));
                 self.redraw();
             }
+            Some(Drag::Seek) => self.seek_to(x),
             Some(Drag::Select(_)) => {
                 self.drag = Some(Drag::Select((x, y)));
                 self.extend_selection();
@@ -1303,6 +1441,11 @@ impl App {
             }
             self.drag = Some(Drag::Select((x, y)));
             self.redraw();
+        } else if self.track().is_some_and(|t| inside(&t, x, y)) {
+            self.drag = Some(Drag::Seek);
+            self.seek_to(x);
+        } else if matches!(self.content, Content::Video(_)) && inside(&view, x, y) {
+            self.act(Action::Play);
         } else if matches!(self.content, Content::Bitmap(_)) && inside(&view, x, y) {
             self.drag = Some(Drag::Pan((x, y)));
         }
@@ -1559,6 +1702,35 @@ impl App {
                 });
             }
         }
+        if let Content::Video(v) = &self.content {
+            let state = v.player.state();
+            let (width, height) = self.client();
+            let size = 36.0 * s;
+            let top = height - (CONTROLS * s + size) / 2.0;
+            let mut place = |action, left: f32, glyph, label| {
+                buttons.push(Button {
+                    action,
+                    rect: area(left, top, left + size, top + size),
+                    glyph,
+                    label,
+                    enabled: true,
+                });
+            };
+            let (glyph, label) = if state.paused || state.ended {
+                ("\u{E768}", tr("Lire (Entrée)", "Play (Enter)"))
+            } else {
+                ("\u{E769}", tr("Pause (Entrée)", "Pause (Enter)"))
+            };
+            place(Action::Play, 10.0 * s, glyph, label);
+            if state.audio {
+                let (glyph, label) = if self.config.sound {
+                    ("\u{E767}", tr("Couper le son (M)", "Mute (M)"))
+                } else {
+                    ("\u{E74F}", tr("Rétablir le son (M)", "Unmute (M)"))
+                };
+                place(Action::Mute, width - 10.0 * s - size, glyph, label);
+            }
+        }
         self.buttons = buttons;
         if self
             .focus
@@ -1573,6 +1745,7 @@ impl App {
         let pages = self.arrange();
         let view = self.view();
         let (scale, palette, wrap) = (self.scale(), self.palette, self.config.wrap);
+        let track = self.track();
         let find = self.find_bar().zip(self.search().map(|s| {
             let missing = s.hits().is_empty() && !s.query().is_empty();
             (s.query().to_string(), s.label(), missing)
@@ -1595,6 +1768,9 @@ impl App {
         let result = painter.frame(palette, scale, |c| {
             content.draw(c, view, wrap)?;
             draw_header(c, header, &zoom, buttons, pages.as_ref());
+            if let Content::Video(v) = &*content {
+                draw_controls(c, v, track);
+            }
             if *truncated {
                 let (w, h) = c.size();
                 let bar = area(0.0, h - NOTICE * scale, w, h);
@@ -1677,6 +1853,36 @@ fn draw_header(
     }
 }
 
+/// Fond, temps écoulé, piste et durée de la barre de lecture.
+fn draw_controls(c: &Canvas, video: &VideoView, track: Option<Area>) {
+    let s = c.scale;
+    let p = &c.palette;
+    let (w, h) = c.size();
+    let top = h - CONTROLS * s;
+    c.fill(area(0.0, top, w, h), p.header);
+    c.fill(area(0.0, top, w, top + 1.0), p.line);
+    let Some(track) = track else { return };
+    let duration = video.player.state().duration;
+    let position = video.position().min(duration);
+    let width = App::time_width(duration) * s;
+    for (text, left) in [
+        (clock(position), track.left - width),
+        (clock(duration), track.right),
+    ] {
+        let place = area(left, top, left + width, h);
+        c.text(&text, place, Style::Small, Align::Center, p.muted);
+    }
+    let middle = ((track.top + track.bottom) / 2.0).round();
+    let line = |right: f32| area(track.left, middle - 2.0 * s, right, middle + 2.0 * s);
+    c.round(line(track.right), 2.0 * s, p.line);
+    if duration > 0.0 {
+        let at = track.left + (track.right - track.left) * (position / duration) as f32;
+        c.round(line(at), 2.0 * s, p.accent);
+        let r = 6.0 * s;
+        c.round(area(at - r, middle - r, at + r, middle + r), r, p.accent);
+    }
+}
+
 fn draw_button(c: &Canvas, button: &Button, hovered: bool, focused: bool) {
     let s = c.scale;
     let p = &c.palette;
@@ -1713,11 +1919,14 @@ fn draw_button(c: &Canvas, button: &Button, hovered: bool, focused: bool) {
 
 fn draw_hint(c: &Canvas, button: &Button) {
     let s = c.scale;
-    let (w, _) = c.size();
+    let (w, h) = c.size();
     let width = c.measure(button.label, Style::Small) + 20.0 * s;
     let middle = (button.rect.left + button.rect.right) / 2.0;
     let left = (middle - width / 2.0).min(w - width - 6.0 * s).max(0.0);
-    let top = button.rect.bottom.max(HEADER * s) + 6.0 * s;
+    let mut top = button.rect.bottom.max(HEADER * s) + 6.0 * s;
+    if top + 26.0 * s > h {
+        top = button.rect.top - 38.0 * s;
+    }
     let rect = area(left, top, left + width, top + 26.0 * s);
     c.round(rect, 6.0 * s, c.palette.header);
     c.outline(rect, 6.0 * s, s, c.palette.line);
@@ -1801,6 +2010,7 @@ fn describe(preview: &Preview) -> Header {
                 plural(l.total)
             ));
         }
+        Payload::Video((w, h)) => parts.push(format!("{w} × {h}")),
         Payload::Info(_) => {}
     }
     if let Some(size) = preview.details.size {
@@ -1940,6 +2150,7 @@ unsafe extern "system" fn procedure(
         }
         WM_PAINT => with_app(App::paint),
         WM_WAKE => with_app(App::drain),
+        WM_MEDIA => with_app(App::on_media),
         WM_FOLLOW => {
             // Une lecture déjà prévue absorbe la rafale ; la reporter figerait
             // l'aperçu tant qu'une flèche reste enfoncée.

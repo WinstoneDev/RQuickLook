@@ -16,11 +16,15 @@ mod keyboard;
 #[cfg(windows)]
 mod paint;
 #[cfg(windows)]
+mod player;
+#[cfg(windows)]
 mod sandbox;
 #[cfg(windows)]
 mod selftest;
 #[cfg(windows)]
 mod tray;
+#[cfg(windows)]
+mod video;
 #[cfg(windows)]
 mod window;
 #[cfg(windows)]
@@ -66,6 +70,7 @@ fn main() {
         ["--worker", "hang"] => loop {
             std::thread::park();
         },
+        ["--worker", "play", ref rest @ ..] => std::process::exit(video::main(rest)),
         ["--worker", ref rest @ ..] => std::process::exit(worker::main(rest)),
         _ => {}
     }

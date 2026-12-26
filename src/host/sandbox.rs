@@ -1,13 +1,16 @@
 //! Lance le processus de décodage avec le strict nécessaire et surveille sa réponse.
+use crate::player::Player;
 use crate::worker::Job;
 use rquicklook::lang::tr;
 use rquicklook::preview::{Bitmap, PreviewError, Request};
 use rquicklook::provider::{Budget, CancelToken, DecodeMode, Decoder, Source};
+use rquicklook::selection::Generation;
 use rquicklook::wire;
 use std::fs::File;
 use std::io::{Seek, SeekFrom};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use windows::core::{w, Error, Owned, Result, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
@@ -20,8 +23,27 @@ use windows::Win32::System::Threading::*;
 
 /// Mémoire maximale du processus de décodage.
 const MEMORY_LIMIT: usize = 768 * 1024 * 1024;
+/// Le lecteur garde plusieurs images décodées : 1,1 Gio mesurés en 4500 × 3000.
+const PLAYER_MEMORY_LIMIT: usize = 2048 * 1024 * 1024;
 
-pub struct Sandbox;
+/// Lecteurs prêts, en attente que l'interface les prenne.
+type Stage = Mutex<Vec<(Generation, Player)>>;
+
+#[derive(Default)]
+pub struct Sandbox {
+    stage: Stage,
+}
+
+impl Sandbox {
+    /// Remet le lecteur préparé pour cette demande et arrête les plus anciens.
+    pub fn take(&self, generation: Generation) -> Option<Player> {
+        let mut stage = self.stage.lock().unwrap_or_else(PoisonError::into_inner);
+        let at = stage.iter().position(|(g, _)| *g == generation);
+        let found = at.map(|i| stage.swap_remove(i).1);
+        stage.retain(|(g, _)| *g > generation);
+        found
+    }
+}
 
 impl Decoder for Sandbox {
     fn decode(
@@ -67,6 +89,23 @@ impl Decoder for Sandbox {
             })?
             .wait(budget, cancel)
     }
+
+    fn play(
+        &self,
+        extension: &str,
+        source: &Source,
+        request: &Request,
+        budget: &Budget,
+        cancel: &CancelToken,
+    ) -> std::result::Result<(u32, u32), PreviewError> {
+        let edge = request.max_edge;
+        let wake = crate::window::wake_media;
+        let player = Player::open(extension, &source.file, edge, budget, cancel, wake)?;
+        let size = player.state().source;
+        let mut stage = self.stage.lock().unwrap_or_else(PoisonError::into_inner);
+        stage.push((request.generation, player));
+        Ok(size)
+    }
 }
 
 /// Étanchéité du processus, en plus du job et de l'intégrité basse.
@@ -84,6 +123,9 @@ pub struct Child {
     _process: Owned<HANDLE>,
     _job: Owned<HANDLE>,
 }
+
+// SAFETY : ces poignées valent pour tout le processus et n'ont qu'un propriétaire.
+unsafe impl Send for Child {}
 
 impl Child {
     /// Attend la réponse. Dans tous les cas, fermer le job tue ensuite le processus.
@@ -117,19 +159,49 @@ impl Child {
     }
 
     pub fn start(args: &[String], input: &File, walls: Walls) -> Result<Self> {
-        match Self::launch(args, input, walls) {
+        Self::start_with(args, input, walls, &[])
+    }
+
+    /// Lecteur vidéo, toujours dans le conteneur. Renvoie aussi le tube de commandes.
+    pub fn start_player(
+        extension: &str,
+        input: &File,
+        memory: HANDLE,
+        edge: u32,
+    ) -> Result<(Self, File)> {
+        // SAFETY : poignées neuves, confiées à leurs propriétaires.
+        unsafe {
+            let (mut read, mut write) = (HANDLE::default(), HANDLE::default());
+            CreatePipe(&mut read, &mut write, None, 0)?;
+            let (read, write) = (Owned::new(read), OwnedHandle::from_raw_handle(write.0));
+            let (read, memory) = (inheritable(*read)?, inheritable(memory)?);
+            let args = [
+                "play".to_string(),
+                extension.to_string(),
+                (memory.0 as isize).to_string(),
+                (read.0 as isize).to_string(),
+                edge.to_string(),
+            ];
+            let extra = [*memory, *read];
+            let child = Self::start_with(&args, input, Walls::Container, &extra)?;
+            Ok((child, write.into()))
+        }
+    }
+
+    fn start_with(args: &[String], input: &File, walls: Walls, extra: &[HANDLE]) -> Result<Self> {
+        match Self::launch(args, input, walls, extra) {
             // Premier décodage : Windows ne trouve pas encore le conteneur.
             Err(e)
                 if walls == Walls::Container && e.code() == ERROR_FILE_NOT_FOUND.to_hresult() =>
             {
                 create_profile()?;
-                Self::launch(args, input, walls)
+                Self::launch(args, input, walls, extra)
             }
             result => result,
         }
     }
 
-    fn launch(args: &[String], input: &File, walls: Walls) -> Result<Self> {
+    fn launch(args: &[String], input: &File, walls: Walls, extra: &[HANDLE]) -> Result<Self> {
         let program = std::env::current_exe().map_err(|_| Error::from(ERROR_FILE_NOT_FOUND))?;
         let mut command: Vec<u16> = format!("\"{}\" --worker", program.display())
             .encode_utf16()
@@ -151,7 +223,12 @@ impl Child {
         // SAFETY : toutes les structures pointées vivent jusqu'à la fin de l'appel,
         // et chaque poignée créée est confiée à un propriétaire.
         unsafe {
-            let job = limited_job()?;
+            // Seul le lecteur reçoit des poignées supplémentaires.
+            let job = limited_job(if extra.is_empty() {
+                MEMORY_LIMIT
+            } else {
+                PLAYER_MEMORY_LIMIT
+            })?;
             let token = low_token()?;
             let (mut read, mut write) = (HANDLE::default(), HANDLE::default());
             CreatePipe(&mut read, &mut write, None, 0)?;
@@ -160,7 +237,7 @@ impl Child {
             let stdin = inheritable(HANDLE(input.as_raw_handle()))?;
             let stdout = inheritable(*write)?;
 
-            let handles = [*stdin, *stdout];
+            let handles = [&[*stdin, *stdout], extra].concat();
             let jobs = [*job];
             let container = match walls {
                 Walls::Container => Some(Container::new()?),
@@ -218,7 +295,7 @@ unsafe fn inheritable(handle: HANDLE) -> Result<Owned<HANDLE>> {
 }
 
 /// Un seul processus, mémoire bornée, aucun accès aux fenêtres ni au presse-papiers.
-unsafe fn limited_job() -> Result<Owned<HANDLE>> {
+unsafe fn limited_job(memory: usize) -> Result<Owned<HANDLE>> {
     let job = Owned::new(CreateJobObjectW(None, None)?);
     let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
     limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
@@ -226,7 +303,7 @@ unsafe fn limited_job() -> Result<Owned<HANDLE>> {
         | JOB_OBJECT_LIMIT_PROCESS_MEMORY
         | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
     limits.BasicLimitInformation.ActiveProcessLimit = 1;
-    limits.ProcessMemoryLimit = MEMORY_LIMIT;
+    limits.ProcessMemoryLimit = memory;
     SetInformationJobObject(
         *job,
         JobObjectExtendedLimitInformation,

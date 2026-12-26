@@ -1,8 +1,10 @@
 //! Contenu affiché : ce que devient une charge utile une fois prête à dessiner.
-use crate::paint::{area, Align, Area, Canvas, Image, Painter, Style};
+use crate::paint::{area, Align, Area, Canvas, Color, Image, Painter, Style};
+use crate::player::Player;
 use rquicklook::lang::tr;
 use rquicklook::layout::{columns, human_size, TextLayout, Viewport};
 use rquicklook::marking::{Mark, Unit};
+use rquicklook::playback::Command;
 use rquicklook::preview::{Bitmap, Info, Kind, Listing, Payload, Preview, TextPayload};
 use rquicklook::search::{Search, MAX_QUERY};
 use windows::core::Result;
@@ -20,6 +22,7 @@ pub enum Content {
     Failed(String),
     Text(TextView),
     Bitmap(BitmapView),
+    Video(Box<VideoView>),
     Listing(ListView),
     Info(InfoView),
 }
@@ -52,6 +55,17 @@ pub struct BitmapView {
     enlarge: bool,
     /// Dimension déjà demandée, pour ne pas la redemander en boucle.
     requested: u32,
+}
+
+pub struct VideoView {
+    pub player: Player,
+    image: Option<Image>,
+    /// Une image reçue n'est pas encore copiée vers Direct2D.
+    fresh: bool,
+    /// Dernière place annoncée au lecteur.
+    room: (u32, u32),
+    /// Position visée, tenue à l'écran jusqu'à la réponse du lecteur.
+    pub target: Option<f64>,
 }
 
 pub struct ListView {
@@ -100,6 +114,8 @@ impl Content {
                 listing: l.clone(),
                 scroll: 0.0,
             }),
+            // L'appelant crée la vue avec son lecteur ; sans lui, il n'y a rien à montrer.
+            Payload::Video(_) => Self::Empty,
             Payload::Info(i) => {
                 let mut info = i.clone();
                 info.rows.extend(rows);
@@ -129,6 +145,10 @@ impl Content {
             Self::Bitmap(b) => {
                 let source = (b.bitmap.source.0 as f32, b.bitmap.source.1 as f32);
                 b.viewport.displayed(source, most, b.enlarge)
+            }
+            Self::Video(v) => {
+                let source = v.player.state().source;
+                Viewport::default().displayed((source.0 as f32, source.1 as f32), most, false)
             }
             Self::Text(t) => {
                 // Estimation après retour à la ligne, sans mettre tout le texte en page.
@@ -171,6 +191,7 @@ impl Content {
             }
             Self::Text(t) => t.draw(c, view, wrap),
             Self::Bitmap(b) => b.draw(c, view),
+            Self::Video(v) => v.draw(c, view),
             Self::Listing(l) => l.draw(c, view),
             Self::Info(i) => {
                 i.draw(c, view);
@@ -269,7 +290,7 @@ pub fn glyph(kind: Kind) -> &'static str {
         Kind::Pdf => "\u{EA90}",
         Kind::Archive => "\u{F012}",
         Kind::Folder => "\u{E8B7}",
-        Kind::Thumbnail => "\u{E714}",
+        Kind::Thumbnail | Kind::Video => "\u{E714}",
         Kind::Binary => "\u{E7C3}",
         Kind::Cloud => "\u{E753}",
         Kind::TooLarge => "\u{E8B9}",
@@ -539,6 +560,76 @@ impl BitmapView {
             c.image(image, center, size, self.viewport.quarter_turns);
             Ok(())
         })
+    }
+}
+
+impl VideoView {
+    pub fn new(player: Player) -> Self {
+        Self {
+            player,
+            image: None,
+            fresh: false,
+            room: (0, 0),
+            target: None,
+        }
+    }
+
+    /// Relève les nouvelles du lecteur.
+    pub fn refresh(&mut self) {
+        if self.player.refresh() {
+            self.fresh = true;
+        }
+        // Les images d'avant le saut ne doivent pas faire reculer le curseur.
+        let now = self.player.state().position;
+        self.target = self.target.filter(|to| (to - now).abs() > 0.5);
+    }
+
+    pub fn position(&self) -> f64 {
+        self.target.unwrap_or(self.player.state().position)
+    }
+
+    pub fn seek(&mut self, to: f64) {
+        let to = to.clamp(0.0, self.player.state().duration);
+        self.target = Some(to);
+        self.player.send(Command::Seek(to));
+    }
+
+    fn draw(&mut self, c: &Canvas, view: Area) -> Result<()> {
+        c.fill(
+            view,
+            Color {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 1.0,
+            },
+        );
+        let source = self.player.state().source;
+        let real = (source.0 as f32, source.1 as f32);
+        let size = Viewport::default().displayed(real, BitmapView::view_size(view), true);
+        // Inutile de recevoir plus de pixels que la vidéo ou l'écran n'en ont.
+        let edge = |shown: f32, real: u32| (shown.round() as u32).clamp(1, real.max(1));
+        let room = (edge(size.0, source.0), edge(size.1, source.1));
+        if room != self.room {
+            self.room = room;
+            self.player.send(Command::Size(room.0, room.1));
+        }
+        let lost = !self.image.as_ref().is_some_and(|i| i.belongs_to(c));
+        if self.fresh || lost {
+            if let Some((pixels, size)) = self.player.frame() {
+                // SAFETY : `frame` garantit la taille ; le lecteur vit pendant l'appel.
+                unsafe { c.video(&mut self.image, pixels, size)? };
+                self.fresh = false;
+            }
+        }
+        if let Some(image) = self.image.as_ref().filter(|i| i.belongs_to(c)) {
+            let center = (
+                (view.left + view.right) / 2.0,
+                (view.top + view.bottom) / 2.0,
+            );
+            c.image(image, center, size, 0);
+        }
+        Ok(())
     }
 }
 
