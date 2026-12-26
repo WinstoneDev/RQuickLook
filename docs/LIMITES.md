@@ -24,4 +24,6 @@ Les limites de sécurité sont dans [SECURITY.md](../SECURITY.md).
 ## Suite prévue
 
 1. Valider le second écran à 150 % (matériel nécessaire).
-2. AppContainer pour le processus isolé, première ouverture à froid, signature de l’exécutable.
+2. Recherche dans le texte (Ctrl+F).
+3. Première ouverture à froid : une seule mesure, 175 ms.
+4. Signature de l’exécutable (certificat nécessaire).

@@ -8,8 +8,9 @@ use std::io::{Seek, SeekFrom};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
-use windows::core::{Error, Owned, Result, PCWSTR, PWSTR};
+use windows::core::{w, Error, Owned, Result, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
+use windows::Win32::Security::Isolation::*;
 use windows::Win32::Security::*;
 use windows::Win32::System::JobObjects::*;
 use windows::Win32::System::Pipes::CreatePipe;
@@ -44,10 +45,28 @@ impl Decoder for Sandbox {
             },
         };
         cancel.check()?;
-        Child::start(&job.to_args(), &source.file)
+        // Les extensions de vignettes ouvrent elles-mêmes le fichier par son chemin.
+        let walls = match mode {
+            DecodeMode::Thumbnail => Walls::LowIntegrity,
+            _ => Walls::Container,
+        };
+        let args = job.to_args();
+        Child::start(&args, &source.file, walls)
+            // Conteneur refusé par la machine (partage réseau, stratégie) : garder au moins
+            // l'intégrité basse. Le contenu du fichier ne peut pas provoquer ce repli.
+            .or_else(|_| Child::start(&args, &source.file, Walls::LowIntegrity))
             .map_err(|e| PreviewError::Other(format!("Décodage isolé indisponible : {e}")))?
             .wait(budget, cancel)
     }
+}
+
+/// Étanchéité du processus, en plus du job et de l'intégrité basse.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Walls {
+    /// Ni fichiers de l'utilisateur, ni réseau : seules les poignées reçues sont lisibles.
+    Container,
+    /// Lecture permise, écriture refusée.
+    LowIntegrity,
 }
 
 /// Processus confiné ; le détruire l'arrête.
@@ -88,7 +107,20 @@ impl Child {
         }
     }
 
-    pub fn start(args: &[String], input: &File) -> Result<Self> {
+    pub fn start(args: &[String], input: &File, walls: Walls) -> Result<Self> {
+        match Self::launch(args, input, walls) {
+            // Premier décodage : Windows ne trouve pas encore le conteneur.
+            Err(e)
+                if walls == Walls::Container && e.code() == ERROR_FILE_NOT_FOUND.to_hresult() =>
+            {
+                create_profile()?;
+                Self::launch(args, input, walls)
+            }
+            result => result,
+        }
+    }
+
+    fn launch(args: &[String], input: &File, walls: Walls) -> Result<Self> {
         let program = std::env::current_exe().map_err(|_| Error::from(ERROR_FILE_NOT_FOUND))?;
         let mut command: Vec<u16> = format!("\"{}\" --worker", program.display())
             .encode_utf16()
@@ -121,7 +153,12 @@ impl Child {
 
             let handles = [*stdin, *stdout];
             let jobs = [*job];
-            let attributes = Attributes::new(&handles, &jobs)?;
+            let container = match walls {
+                Walls::Container => Some(Container::new()?),
+                Walls::LowIntegrity => None,
+            };
+            let capabilities: Vec<_> = container.iter().map(Container::capabilities).collect();
+            let attributes = Attributes::new(&handles, &jobs, &capabilities)?;
             let startup = STARTUPINFOEXW {
                 StartupInfo: STARTUPINFOW {
                     cb: size_of::<STARTUPINFOEXW>() as u32,
@@ -245,33 +282,93 @@ unsafe fn low_token() -> Result<Owned<HANDLE>> {
     Ok(restricted)
 }
 
+const PROFILE: PCWSTR = w!("RQuickLook.Decoder");
+
+/// Identité AppContainer sans aucune capacité.
+struct Container(PSID);
+
+impl Container {
+    unsafe fn new() -> Result<Self> {
+        DeriveAppContainerSidFromAppContainerName(PROFILE).map(Self)
+    }
+
+    fn capabilities(&self) -> SECURITY_CAPABILITIES {
+        SECURITY_CAPABILITIES {
+            AppContainerSid: self.0,
+            ..Default::default()
+        }
+    }
+}
+
+impl Drop for Container {
+    fn drop(&mut self) {
+        // SAFETY : SID alloué par DeriveAppContainerSidFromAppContainerName.
+        unsafe { FreeSid(self.0) };
+    }
+}
+
+/// Enregistre le conteneur pour l'utilisateur courant. Il ne contient aucune donnée :
+/// absent ou supprimé, il est simplement recréé.
+fn create_profile() -> Result<()> {
+    // SAFETY : chaînes constantes ; le SID reçu est libéré aussitôt.
+    unsafe {
+        let text = w!("Décodage isolé de RQuickLook");
+        match CreateAppContainerProfile(PROFILE, w!("RQuickLook"), text, None) {
+            Ok(sid) => {
+                FreeSid(sid);
+                Ok(())
+            }
+            // Deux décodages simultanés : l'autre vient de le créer.
+            Err(e) if e.code() == ERROR_ALREADY_EXISTS.to_hresult() => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// Supprime le conteneur à la désinstallation ; réussit aussi s'il n'existe pas.
+pub fn remove_profile() -> Result<()> {
+    // SAFETY : chaîne constante.
+    unsafe { DeleteAppContainerProfile(PROFILE) }
+}
+
 /// Liste d'attributs : seules deux poignées sont héritées, et le processus naît
-/// déjà dans son job.
+/// déjà dans son job et son conteneur.
 struct Attributes(Vec<usize>);
 
 impl Attributes {
     /// Les tranches doivent survivre à la création du processus.
-    unsafe fn new(handles: &[HANDLE], jobs: &[HANDLE]) -> Result<Self> {
+    unsafe fn new(
+        handles: &[HANDLE],
+        jobs: &[HANDLE],
+        capabilities: &[SECURITY_CAPABILITIES],
+    ) -> Result<Self> {
         let mut size = 0;
         // Le premier appel échoue toujours : il ne renvoie que la taille.
-        let _ = InitializeProcThreadAttributeList(None, 2, None, &mut size);
+        let _ = InitializeProcThreadAttributeList(None, 3, None, &mut size);
         let mut buffer = Self(vec![0usize; size.div_ceil(size_of::<usize>())]);
         InitializeProcThreadAttributeList(
             Some(LPPROC_THREAD_ATTRIBUTE_LIST(buffer.0.as_mut_ptr().cast())),
-            2,
+            3,
             None,
             &mut size,
         )?;
         for (attribute, values) in [
-            (PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles),
-            (PROC_THREAD_ATTRIBUTE_JOB_LIST, jobs),
+            (PROC_THREAD_ATTRIBUTE_HANDLE_LIST, bytes(handles)),
+            (PROC_THREAD_ATTRIBUTE_JOB_LIST, bytes(jobs)),
+            (
+                PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+                bytes(capabilities),
+            ),
         ] {
+            if values.1 == 0 {
+                continue;
+            }
             UpdateProcThreadAttribute(
                 buffer.list(),
                 0,
                 attribute as usize,
-                Some(values.as_ptr().cast()),
-                size_of_val(values),
+                Some(values.0),
+                values.1,
                 None,
                 None,
             )?;
@@ -282,6 +379,10 @@ impl Attributes {
     fn list(&self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
         LPPROC_THREAD_ATTRIBUTE_LIST(self.0.as_ptr().cast_mut().cast())
     }
+}
+
+fn bytes<T>(values: &[T]) -> (*const core::ffi::c_void, usize) {
+    (values.as_ptr().cast(), size_of_val(values))
 }
 
 impl Drop for Attributes {

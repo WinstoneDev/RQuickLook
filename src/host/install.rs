@@ -189,10 +189,18 @@ pub fn uninstall(purge: bool) -> io::Result<()> {
         RegDeleteTreeW(HKEY_CURRENT_USER, &wide(&places.uninstall_key()))
     }));
     keep(remove_program(&places.program));
+    if !places.test {
+        keep(clean());
+    }
     if purge {
         keep(absent_ok(fs::remove_dir_all(&places.config)));
     }
     first_error
+}
+
+/// Retire ce que Windows garde pour le décodage isolé.
+pub fn clean() -> io::Result<()> {
+    crate::sandbox::remove_profile().map_err(io::Error::other)
 }
 
 /// Ferme l'instance résidente. Utilisé par le programme d'installation.

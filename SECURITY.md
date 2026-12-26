@@ -9,14 +9,15 @@ Aucun audit externe n’a été réalisé. Signaler une faille en privé par [ce
 Les fichiers sont compilés par GitHub Actions depuis l’étiquette publiée.
 
 ~~~powershell
-Get-FileHash .\RQuickLook-0.2.1-setup-x64.exe   # comparer à SHA256SUMS.txt
-gh attestation verify .\RQuickLook-0.2.1-setup-x64.exe --repo WinstoneDev/RQuickLook
+Get-FileHash .\RQuickLook-0.3.0-setup-x64.exe   # comparer à SHA256SUMS.txt
+gh attestation verify .\RQuickLook-0.3.0-setup-x64.exe --repo WinstoneDev/RQuickLook
 ~~~
 
 ## Ce qui est en place
 
 - Le noyau interdit le code `unsafe`. Il traite texte, en-têtes, sommaires ZIP et réponses du décodeur.
 - Images, PDF et vignettes sont décodés dans un processus jetable : intégrité basse, privilèges retirés, 768 Mio, dix secondes, aucun processus enfant, deux poignées héritées (le fichier en lecture et la sortie).
+- Pour les images et les PDF, ce processus vit dans un AppContainer sans capacité : ni fichiers de l’utilisateur, ni réseau.
 - L’hôte traite la réponse de ce processus comme hostile et borne les tailles avant d’allouer.
 - `rquicklook-host --self-test` vérifie ces restrictions sur la machine.
 - Aucun accès réseau, aucune ouverture du fichier par son application, aucun moteur HTML.
@@ -24,7 +25,9 @@ gh attestation verify .\RQuickLook-0.2.1-setup-x64.exe --repo WinstoneDev/RQuick
 
 ## Limites connues
 
-- L’intégrité basse empêche l’écriture, pas la lecture : un décodeur compromis pourrait lire d’autres fichiers de l’utilisateur. Un AppContainer irait plus loin.
-- Les vignettes passent par les extensions du Shell installées, dont certaines s’exécutent hors du bac à sable, comme dans l’Explorateur.
+- Si Windows refuse de lancer le conteneur, le décodage se replie sur l’intégrité basse seule : écriture refusée, mais lecture et réseau possibles. `--self-test` échoue alors.
+- Un décodeur compromis pourrait écrire dans le dossier propre au conteneur (`%LOCALAPPDATA%\Packages\RQuickLook.Decoder`). L’application n’y lit rien.
+- Les vignettes (vidéos, Office) restent hors du conteneur, à intégrité basse, car leurs extensions ouvrent elles-mêmes le fichier. Elles passent par les extensions du Shell installées, dont certaines s’exécutent hors du bac à sable, comme dans l’Explorateur.
+- Le presse-papiers n’est écrit que par une copie explicite. Il n’est jamais lu.
 - Le crochet clavier voit passer les frappes de la session. Il ne conserve que l’instant de la dernière lettre et ne transmet rien. Les fenêtres lancées en administrateur lui échappent.
 - L’exécutable n’est pas signé.

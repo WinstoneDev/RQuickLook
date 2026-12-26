@@ -27,7 +27,7 @@ Chaque demande porte une génération. Le réducteur ignore toute réponse qui n
 | keys | Sort de chaque touche selon ce qui a le focus |
 | provider | Port `PreviewProvider`, budget, annulation, port `Decoder` |
 | sniff, text, archive, highlight | Lecture des contenus |
-| layout | Découpage du texte, géométrie, zoom |
+| layout, marking | Découpage du texte, géométrie, zoom, sélection |
 | cache, config, wire | LRU, configuration versionnée, échange avec le processus isolé |
 
 ## Hôte Windows (`src/host`)
@@ -38,7 +38,7 @@ Chaque demande porte une génération. Le réducteur ignore toute réponse qui n
 | content, paint | Vues et primitives Direct2D |
 | explorer, keyboard | Sélection par COM, crochet clavier |
 | sandbox, worker, selftest | Processus restreint, décodage, contrôle du confinement |
-| tray, install, accessibility | Zone de notification, installation, UI Automation |
+| tray, install, clipboard, accessibility | Zone de notification, installation, copie, UI Automation |
 
 `src/main.rs` reste l’outil de diagnostic multiplateforme : statut 0 ou 2.
 

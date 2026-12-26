@@ -117,3 +117,12 @@ begin
   if not Result then
     SuppressibleMsgBox(CustomMessage('StillRunning'), mbError, MB_OK, IDOK);
 end;
+
+{ Le conteneur du décodage isolé appartient à Windows : le retirer avant le programme. }
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Code: Integer;
+begin
+  if CurUninstallStep = usUninstall then
+    Exec(ExpandConstant('{app}\RQuickLook.exe'), '--clean', '', SW_HIDE, ewWaitUntilTerminated, Code);
+end;

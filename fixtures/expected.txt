@@ -18,7 +18,7 @@
 
 - **Rapide** : un texte de 64 Kio s’affiche en 54 ms au 95e centile sur la machine de développement.
 - **Discret** : environ 2 Mio de mémoire au repos. Pas de navigateur embarqué, pas de compte, pas de réseau.
-- **Prudent** : images et PDF sont décodés dans un processus isolé, sans droit d’écriture. HTML et SVG s’affichent comme du code.
+- **Prudent** : images et PDF sont décodés dans un processus isolé, sans accès à vos autres fichiers ni au réseau. HTML et SVG s’affichent comme du code.
 - **Respectueux du clavier** : l’Explorateur garde le focus. Espace reste un espace pendant un renommage ou une recherche.
 
 Les conditions de mesure sont dans [docs/MESURES.md](docs/MESURES.md).

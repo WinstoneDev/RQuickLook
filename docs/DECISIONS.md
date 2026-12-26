@@ -19,6 +19,14 @@ La fluidité du zoom sur de très grands écrans n’a pas été comparée. Une 
 
 Un processus neuf coûte environ 20 ms et ne garde aucun état d’un fichier à l’autre. Un processus conservé serait plus rapide mais un fichier hostile pourrait influencer le suivant.
 
+## AppContainer pour les images et les PDF
+
+L’intégrité basse seule laissait un décodeur compromis lire les fichiers de l’utilisateur et joindre le réseau ; `--self-test` l’a confirmé avant le changement. Coût mesuré : environ 4 ms par image et 28 ms par PDF. Windows exige un profil enregistré, créé au premier décodage, sans donnée utile : il est recréé s’il manque et supprimé par `--clean`, qu’appelle le désinstalleur.
+
+## Couleur unique du texte sélectionné
+
+Aucun fond assez visible ne gardait un contraste de 4,5 avec toutes les couleurs syntaxiques. Le texte sélectionné prend donc une seule couleur, ce qui convient aussi au contraste élevé.
+
 ## Crochet clavier
 
 Seul moyen d’intercepter Espace sans injecter de code dans l’Explorateur. La touche n’est retenue que si une liste de fichiers a le focus ; tout doute la laisse native. Une lettre tapée dans la seconde précédente la laisse aussi native, pour la recherche par nom.

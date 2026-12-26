@@ -6,7 +6,7 @@
 
 - **Fast**: a 64 KiB text file appears in 54 ms (95th percentile, on the development machine).
 - **Light**: about 2 MiB of memory when idle. No embedded browser, no account, no network access.
-- **Careful**: images and PDFs are decoded in an isolated process that cannot write to your files.
+- **Careful**: images and PDFs are decoded in an isolated process with no access to your other files or the network.
 - **Keyboard friendly**: Explorer keeps the focus. Space stays a space while renaming or searching.
 
 Previews text and code, images, PDF pages, ZIP contents, folders, and Windows thumbnails for videos and Office documents.

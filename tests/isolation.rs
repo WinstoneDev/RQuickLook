@@ -145,9 +145,15 @@ fn sandboxed_child_works_and_is_confined() {
     assert!(output.status.success(), "{report}");
     for line in [
         "decodage: ok",
-        "integrite: basse",
-        "ecriture utilisateur: refusee",
-        "processus enfant: refuse",
+        "pdf: ok",
+        "documents, integrite: basse",
+        "documents, ecriture utilisateur: refusee",
+        "documents, processus enfant: refuse",
+        "documents, lecture utilisateur: refusee",
+        "documents, reseau: refuse",
+        "vignettes, integrite: basse",
+        "vignettes, ecriture utilisateur: refusee",
+        "vignettes, processus enfant: refuse",
         "delai: interrompu",
         "annulation: interrompue",
     ] {

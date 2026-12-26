@@ -46,7 +46,9 @@ fn main() {
     let mut args: Vec<&str> = args.iter().map(String::as_str).collect();
     // Le processus de décodage ne doit rien initialiser d'autre.
     match args[..] {
-        ["--worker", "probe", target] => std::process::exit(selftest::probe(target)),
+        ["--worker", "probe", target, readable, port] => {
+            std::process::exit(selftest::probe(target, readable, port))
+        }
         ["--worker", "hang"] => loop {
             std::thread::park();
         },
@@ -72,6 +74,8 @@ fn main() {
         ["--uninstall"] => io(install::uninstall(false)),
         ["--uninstall", "--purge"] => io(install::uninstall(true)),
         ["--quit"] => io(install::quit()),
+        // Appelé par le désinstalleur.
+        ["--clean"] => io(install::clean()),
         ["--autostart", "on"] => io(install::set_autostart(true)),
         ["--autostart", "off"] => io(install::set_autostart(false)),
         ["--self-test"] => std::process::exit(selftest::main()),

@@ -2,12 +2,16 @@
 
 Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/). Versions selon [SemVer](https://semver.org/lang/fr/).
 
-## [Non publié]
+## [0.3.0] - 2026-12-26
 
 ### Ajouté
 
 - Sélection du texte à la souris : glisser, double-clic pour un mot, triple-clic pour une ligne, Maj + clic pour étendre.
 - Copie avec Ctrl+C ou le bouton Copier. Sans sélection, tout l’extrait affiché est copié. Ctrl+A sélectionne tout.
+
+### Sécurité
+
+- Images et PDF sont décodés dans un AppContainer sans aucune capacité : un fichier piégé ne peut plus lire les autres fichiers de l’utilisateur ni joindre le réseau. Le conteneur est retiré à la désinstallation.
 
 ## [0.2.1] - 2026-12-26
 
@@ -32,5 +36,6 @@ Première version publique.
 
 - La démonstration web ne retient plus Espace sur les boutons et les champs.
 
+[0.3.0]: https://github.com/WinstoneDev/RQuickLook/releases/tag/v0.3.0
 [0.2.1]: https://github.com/WinstoneDev/RQuickLook/releases/tag/v0.2.1
 [0.2.0]: https://github.com/WinstoneDev/RQuickLook/releases/tag/v0.2.0

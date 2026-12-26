@@ -2,7 +2,7 @@
 //!
 //! Le mode `--worker probe` exécute, depuis le processus confiné, des actions
 //! qui doivent échouer. Il n'existe que pour ce contrôle.
-use crate::sandbox::{Child, Sandbox};
+use crate::sandbox::{Child, Sandbox, Walls};
 use rquicklook::preview::{PreviewError, Request};
 use rquicklook::provider::{Budget, CancelToken, DecodeMode, Decoder, Source};
 use rquicklook::sniff::Format;
@@ -15,6 +15,14 @@ use windows::Win32::Security::{
     TOKEN_QUERY,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+/// Une page blanche. L'absence de table des références est tolérée par les lecteurs.
+const PDF: &[u8] = b"%PDF-1.4
+1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj
+2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj
+3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 100 100]>>endobj
+trailer<</Size 4/Root 1 0 R>>
+%%EOF";
 
 pub fn main() -> i32 {
     match run() {
@@ -74,12 +82,49 @@ fn checks(folder: &Path) -> std::io::Result<String> {
         Err(e) => format!("decodage: ECHEC {e}\n"),
     };
 
+    // Le moteur PDF passe par WinRT, plus exigeant qu'un codec d'image dans un conteneur.
+    std::fs::write(&image, PDF)?;
+    let start = Instant::now();
+    let page = decode(DecodeMode::Pdf, Budget::default(), &CancelToken::default())?;
+    let elapsed = start.elapsed();
+    report += &match page {
+        Ok(_) => format!("pdf: ok ({} ms)\n", elapsed.as_millis()),
+        Err(e) => format!("pdf: ECHEC {e}\n"),
+    };
+
     let target = folder.join("interdit.txt");
     let input = std::fs::File::open(&image)?;
-    let args = ["probe".to_string(), target.display().to_string()];
-    let mut child = Child::start(&args, &input).map_err(std::io::Error::other)?;
-    if let Some(mut output) = child.output.take() {
-        output.read_to_string(&mut report)?;
+    // Témoins : hors du bac à sable, lire ce fichier et joindre ce port fonctionne.
+    let server = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let port = server.local_addr()?.port();
+    std::fs::read(&image)?;
+    std::net::TcpStream::connect(("127.0.0.1", port))?;
+    for (label, walls) in [
+        ("documents", Walls::Container),
+        ("vignettes", Walls::LowIntegrity),
+    ] {
+        let args = [
+            "probe".to_string(),
+            target.display().to_string(),
+            image.display().to_string(),
+            port.to_string(),
+        ];
+        let mut child = Child::start(&args, &input, walls).map_err(std::io::Error::other)?;
+        let mut lines = String::new();
+        if let Some(mut output) = child.output.take() {
+            output.read_to_string(&mut lines)?;
+        }
+        if lines.is_empty() {
+            report += &format!("{label}, ECHEC : aucune réponse\n");
+        }
+        for line in lines.lines() {
+            // Les extensions du Shell ont besoin de lire : limite annoncée, pas un échec.
+            let expected = walls == Walls::LowIntegrity
+                && (line.starts_with("lecture") || line.starts_with("reseau"));
+            if !expected {
+                report += &format!("{label}, {line}\n");
+            }
+        }
     }
 
     // Un processus qui ne répond jamais doit être arrêté, pas attendu.
@@ -88,7 +133,7 @@ fn checks(folder: &Path) -> std::io::Result<String> {
             time,
             ..Budget::default()
         };
-        Child::start(&["hang".into()], &input)
+        Child::start(&["hang".into()], &input, Walls::Container)
             .map_err(std::io::Error::other)
             .map(|child| child.wait(&budget, cancel))
     };
@@ -106,7 +151,7 @@ fn checks(folder: &Path) -> std::io::Result<String> {
 }
 
 /// Exécuté dans le processus confiné.
-pub fn probe(target: &str) -> i32 {
+pub fn probe(target: &str, readable: &str, port: &str) -> i32 {
     let mut out = std::io::stdout().lock();
     let level = integrity().unwrap_or(u32::MAX);
     let _ = writeln!(
@@ -128,6 +173,21 @@ pub fn probe(target: &str) -> i32 {
         out,
         "processus enfant: {}",
         if spawned { "autorise" } else { "refuse" }
+    );
+    let read = std::fs::read(readable).is_ok();
+    let _ = writeln!(
+        out,
+        "lecture utilisateur: {}",
+        if read { "autorisee" } else { "refusee" }
+    );
+    let reached = port.parse().is_ok_and(|port: u16| {
+        let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        std::net::TcpStream::connect_timeout(&address, Duration::from_millis(500)).is_ok()
+    });
+    let _ = writeln!(
+        out,
+        "reseau: {}",
+        if reached { "autorise" } else { "refuse" }
     );
     0
 }

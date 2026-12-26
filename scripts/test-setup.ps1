@@ -9,6 +9,7 @@ $folder = Join-Path ([IO.Path]::GetTempPath()) "rquicklook setup $PID"
 $exe = "$folder\RQuickLook.exe"
 $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $entry = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{6E0C2C0B-5B0E-4E0B-9C57-2F6D3A8B71D4}_is1'
+$container = "$env:LOCALAPPDATA\Packages\RQuickLook.Decoder"
 $links = @(
     (Join-Path ([Environment]::GetFolderPath('Programs')) 'RQuickLook.lnk')
     (Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'RQuickLook.lnk')
@@ -41,6 +42,8 @@ $app = Start-Process $exe -PassThru
 Start-Sleep 2
 Invoke-Checked $exe '--autostart', 'on'
 Assert (Test-Autostart) 'démarrage activé depuis le menu'
+Invoke-Checked $exe '--self-test'
+Assert (Test-Path $container) 'décodage confiné vérifié sur la copie installée'
 Invoke-Checked "$folder\unins000.exe" '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
 # Le désinstalleur se termine dans une copie temporaire.
 for ($i = 0; $i -lt 50 -and (Test-Path $folder); $i++) { Start-Sleep -Milliseconds 200 }
@@ -49,3 +52,4 @@ Assert (-not (Test-Path $folder)) 'dossier supprimé'
 Assert (-not ($links | Where-Object { Test-Path $_ })) 'aucun raccourci résiduel'
 Assert (-not (Test-Autostart)) 'aucun démarrage automatique résiduel'
 Assert (-not (Test-Path $entry)) 'entrée des Paramètres supprimée'
+Assert (-not (Test-Path $container)) 'aucun conteneur résiduel'
