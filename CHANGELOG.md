@@ -2,6 +2,13 @@
 
 Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/). Versions selon [SemVer](https://semver.org/lang/fr/).
 
+## [Non publié]
+
+### Ajouté
+
+- Sélection du texte à la souris : glisser, double-clic pour un mot, triple-clic pour une ligne, Maj + clic pour étendre.
+- Copie avec Ctrl+C ou le bouton Copier. Sans sélection, tout l’extrait affiché est copié. Ctrl+A sélectionne tout.
+
 ## [0.2.1] - 2026-12-26
 
 ### Corrigé

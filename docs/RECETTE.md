@@ -22,6 +22,7 @@ Automatisés par `cargo test --locked` :
 - [x] Deux onglets : l’aperçu correspond à l’onglet affiché.
 - [x] Fichier du bureau. Fermeture de l’Explorateur pendant l’aperçu.
 - [x] Raccourci personnalisé. Dossier exclu.
+- [x] Texte : glisser, double-clic, triple-clic, Maj + clic, défilement automatique, Ctrl+A et Ctrl+C.
 - [ ] Second écran à 150 % : centrage et netteté.
 - [ ] Contraste élevé et lecteur d’écran réel.
 - [ ] Menu de la zone de notification, démarrage automatique réel.

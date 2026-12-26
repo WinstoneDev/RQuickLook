@@ -4,6 +4,8 @@
 #[cfg(windows)]
 mod accessibility;
 #[cfg(windows)]
+mod clipboard;
+#[cfg(windows)]
 mod content;
 #[cfg(windows)]
 mod explorer;

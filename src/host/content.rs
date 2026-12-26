@@ -1,6 +1,7 @@
 //! Contenu affiché : ce que devient une charge utile une fois prête à dessiner.
-use crate::paint::{area, Align, Area, Canvas, Image, Style};
+use crate::paint::{area, Align, Area, Canvas, Image, Painter, Style};
 use rquicklook::layout::{human_size, TextLayout, Viewport};
+use rquicklook::marking::{Mark, Unit};
 use rquicklook::preview::{Bitmap, Info, Kind, Listing, Payload, Preview, TextPayload};
 use windows::core::Result;
 
@@ -30,6 +31,9 @@ pub struct TextView {
     /// Première rangée visible, fractionnaire pour les pavés tactiles.
     scroll: f32,
     shift: f32,
+    mark: Option<Mark>,
+    /// Coin haut gauche du texte au dernier dessin.
+    origin: (f32, f32),
 }
 
 pub struct BitmapView {
@@ -71,6 +75,8 @@ impl Content {
                 wrapped_at: None,
                 scroll: 0.0,
                 shift: 0.0,
+                mark: None,
+                origin: (0.0, 0.0),
             }),
             Payload::Bitmap(b) => Self::Bitmap(BitmapView {
                 bitmap: b.clone(),
@@ -280,6 +286,46 @@ fn draw_message(c: &Canvas, view: Area, icon: &str, message: &str, below: f32) -
 }
 
 impl TextView {
+    /// Position dans le texte sous le point donné, ramenée au texte le plus proche.
+    fn position(&self, painter: &mut Painter, x: f32, y: f32, scale: f32) -> Option<usize> {
+        let (cw, ch) = painter.cell(scale).ok()?;
+        let offset = (self.scroll.fract() * ch).round();
+        let below = ((y - self.origin.1 + offset) / ch).floor();
+        let index = (self.scroll.floor() + below).max(0.0) as usize;
+        let row = self.layout.rows[index.min(self.layout.rows.len().checked_sub(1)?)];
+        let text = &self.payload.text[row.start as usize..row.end as usize];
+        let x = x - self.origin.0 + (self.shift * cw).round();
+        Some(row.start as usize + painter.locate(text, x.max(0.0), scale).ok()?)
+    }
+
+    pub fn begin_mark(&mut self, painter: &mut Painter, at: (f32, f32), scale: f32, unit: Unit) {
+        if let Some(position) = self.position(painter, at.0, at.1, scale) {
+            self.mark = Some(Mark::new(&self.payload.text, position, unit));
+        }
+    }
+
+    /// Prolonge la sélection ; en crée une si besoin (Maj + clic).
+    pub fn extend_mark(&mut self, painter: &mut Painter, at: (f32, f32), scale: f32) {
+        if let Some(position) = self.position(painter, at.0, at.1, scale) {
+            let text = &self.payload.text;
+            self.mark
+                .get_or_insert_with(|| Mark::new(text, position, Unit::Char))
+                .extend(text, position);
+        }
+    }
+
+    pub fn mark_all(&mut self) {
+        self.mark = Some(Mark::all(&self.payload.text));
+    }
+
+    /// Texte sélectionné, ou tout l'extrait affiché.
+    pub fn to_copy(&self) -> &str {
+        match self.mark.as_ref().map(Mark::range) {
+            Some(range) if !range.is_empty() => &self.payload.text[range],
+            _ => &self.payload.text,
+        }
+    }
+
     fn draw(&mut self, c: &Canvas, view: Area, wrap: bool) -> Result<()> {
         let s = c.scale;
         let (cw, ch) = c.cell();
@@ -308,6 +354,8 @@ impl TextView {
             }
         }
         let top = view.top + PADDING * s;
+        self.origin = (left, top);
+        let marked = self.mark.as_ref().map(Mark::range).unwrap_or_default();
         let visible = (view.bottom - view.top - 2.0 * PADDING * s) / ch;
         let max = (self.layout.rows.len() as f32 - visible).max(0.0);
         self.scroll = self.scroll.clamp(0.0, max);
@@ -325,9 +373,12 @@ impl TextView {
             let text = &self.payload.text[row.start as usize..row.end as usize];
             let language = self.payload.language;
             let spans = self.layout.spans(&self.payload.text, language, *row);
-            c.clip(text_area, || {
-                c.code(text, &spans, (left - (self.shift * cw).round(), y))
-            })?;
+            let (start, end) = (row.start as usize, row.end as usize);
+            let part = marked.start.clamp(start, end) - start..marked.end.clamp(start, end) - start;
+            let line_ends = self.payload.text.as_bytes().get(end) == Some(&b'\n');
+            let through = line_ends && marked.start <= end && marked.end > end;
+            let at = (left - (self.shift * cw).round(), y);
+            c.clip(text_area, || c.code(text, &spans, at, part, through))?;
         }
         Ok(())
     }

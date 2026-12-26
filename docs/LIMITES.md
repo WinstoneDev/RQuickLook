@@ -2,7 +2,9 @@
 
 ## Fonctions
 
-- Le texte ne peut être ni sélectionné, ni copié, ni recherché.
+- Pas de recherche dans le texte. La sélection se fait à la souris ou avec Ctrl+A, pas avec Maj + flèches.
+- Le texte d’un PDF ne peut pas être sélectionné.
+- Une rangée est dessinée et sélectionnable jusqu’à 4096 octets. Ctrl+A copie bien toute la ligne.
 - GIF : première image seulement. Les profils de couleur ICC sont ignorés.
 - Au-delà de 1 Mio, seul le début d’un texte s’affiche.
 - La boîte « Ouvrir un fichier » des applications n’est pas prise en charge.
@@ -21,6 +23,5 @@ Les limites de sécurité sont dans [SECURITY.md](../SECURITY.md).
 
 ## Suite prévue
 
-1. Valider le second écran à 150 %.
-2. Sélection et copie du texte.
-3. AppContainer pour le processus isolé, première ouverture à froid, signature de l’exécutable.
+1. Valider le second écran à 150 % (matériel nécessaire).
+2. AppContainer pour le processus isolé, première ouverture à froid, signature de l’exécutable.

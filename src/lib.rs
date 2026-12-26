@@ -7,6 +7,7 @@ pub mod config;
 pub mod highlight;
 pub mod keys;
 pub mod layout;
+pub mod marking;
 pub mod preview;
 pub mod provider;
 pub mod selection;

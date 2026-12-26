@@ -55,6 +55,11 @@ pub fn changed(window: HWND, text: &str) {
         current.clear();
         current.push_str(text);
     }
+    notify(window, text);
+}
+
+/// Annonce un événement sans changer la description du contenu.
+pub fn notify(window: HWND, text: &str) {
     // SAFETY : le fournisseur vit pendant l'appel, les chaînes aussi.
     unsafe {
         if !UiaClientsAreListening().as_bool() {

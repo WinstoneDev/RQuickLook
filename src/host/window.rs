@@ -6,10 +6,11 @@ use crate::content::{glyph, Content};
 use crate::explorer::{self, ExplorerSource};
 use crate::paint::{area, wide, Align, Area, Canvas, Painter, Palette, Style};
 use crate::sandbox::Sandbox;
-use crate::{accessibility, install, keyboard, tray};
+use crate::{accessibility, clipboard, install, keyboard, tray};
 use rquicklook::config::{Config, Theme};
 use rquicklook::keys::{KeyAction, Shortcut};
 use rquicklook::layout::{human_size, window_rect};
+use rquicklook::marking::Unit;
 use rquicklook::preview::{Kind, Payload, Preview, PreviewError, Request};
 use rquicklook::provider::{Budget, CancelToken, Engine};
 use rquicklook::selection::{Generation, Monitor, Rect, Selection, SelectionSource, WindowId};
@@ -57,6 +58,11 @@ const TIMER_SLOW: usize = 1;
 const TIMER_FOLLOW: usize = 2;
 const TIMER_REFINE: usize = 3;
 const TIMER_PURGE: usize = 4;
+const TIMER_SCROLL: usize = 5;
+const TIMER_COPIED: usize = 6;
+const SCROLL_MS: u32 = 40;
+/// Durée de la coche qui confirme une copie.
+const COPIED_MS: u32 = 1500;
 /// Un fichier affiché plus vite n'a pas besoin d'état d'attente.
 const SLOW_MS: u32 = 150;
 const FOLLOW_MS: u32 = 30;
@@ -93,6 +99,7 @@ enum Action {
     Close,
     Theme,
     Wrap,
+    Copy,
     ZoomIn,
     ZoomOut,
     Rotate,
@@ -120,6 +127,8 @@ enum Drag {
     /// Écart entre la souris et le haut du curseur de défilement.
     Scroll(f32),
     Pan((f32, f32)),
+    /// Dernière position de la souris pendant une sélection de texte.
+    Select((f32, f32)),
 }
 
 struct App {
@@ -142,6 +151,9 @@ struct App {
     hover: Option<Action>,
     focus: Option<Action>,
     drag: Option<Drag>,
+    /// Heure et lieu du dernier double-clic, pour reconnaître le troisième.
+    double_click: Option<(Instant, (f32, f32))>,
+    copied: bool,
     config: Config,
     config_path: PathBuf,
     /// L'utilisateur a déplacé la fenêtre : ne plus la recentrer.
@@ -293,6 +305,8 @@ impl App {
             hover: None,
             focus: None,
             drag: None,
+            double_click: None,
+            copied: false,
             config,
             config_path,
             placed: false,
@@ -467,6 +481,7 @@ impl App {
             // Une page ou une finesse en cours garde l'ancien rendu à l'écran.
             same_file = self.current.as_ref().is_some_and(|(p, _)| *p == path);
             if !same_file {
+                self.drag = None;
                 self.content = Content::Loading;
                 self.current = None;
                 self.header = Header {
@@ -580,7 +595,13 @@ impl App {
             for hook in self.hooks.drain(..) {
                 let _ = UnhookWinEvent(hook);
             }
-            for timer in [TIMER_SLOW, TIMER_FOLLOW, TIMER_REFINE] {
+            for timer in [
+                TIMER_SLOW,
+                TIMER_FOLLOW,
+                TIMER_REFINE,
+                TIMER_SCROLL,
+                TIMER_COPIED,
+            ] {
                 let _ = KillTimer(Some(self.window), timer);
             }
             SetTimer(Some(self.window), TIMER_PURGE, PURGE_MS, None);
@@ -595,6 +616,8 @@ impl App {
         self.hover = None;
         self.focus = None;
         self.drag = None;
+        self.double_click = None;
+        self.copied = false;
         self.pressed_at = None;
         self.painter.release();
     }
@@ -764,6 +787,7 @@ impl App {
                 self.config.wrap = !self.config.wrap;
                 self.save_config();
             }
+            Action::Copy => self.copy(),
             Action::ZoomIn => self.zoom(1.25, (0.0, 0.0)),
             Action::ZoomOut => self.zoom(0.8, (0.0, 0.0)),
             Action::Rotate => {
@@ -787,6 +811,27 @@ impl App {
                 }
             }
             Action::Download => self.handle(Event::AllowDownload),
+        }
+        self.redraw();
+    }
+
+    fn copy(&mut self) {
+        let Content::Text(t) = &self.content else {
+            return;
+        };
+        let done = clipboard::copy(self.window, t.to_copy()).is_ok();
+        self.copied = done;
+        accessibility::notify(
+            self.window,
+            if done {
+                "Texte copié"
+            } else {
+                "Copie impossible"
+            },
+        );
+        if done {
+            // SAFETY : minuteur de notre fenêtre.
+            unsafe { SetTimer(Some(self.window), TIMER_COPIED, COPIED_MS, None) };
         }
         self.redraw();
     }
@@ -881,6 +926,20 @@ impl App {
         if key == VK_ESCAPE || key == VK_SPACE || pressed == self.config.shortcut {
             self.act(Action::Close);
             return true;
+        }
+        if pressed.ctrl && !pressed.alt && !pressed.shift {
+            match (&mut self.content, key) {
+                (Content::Text(t), VK_A) => {
+                    t.mark_all();
+                    self.redraw();
+                    return true;
+                }
+                (Content::Text(_), VK_C | VK_INSERT) => {
+                    self.copy();
+                    return true;
+                }
+                _ => {}
+            }
         }
         let (view, cell, scale) = (self.view(), self.cell(), self.scale());
         if let Content::Bitmap(b) = &mut self.content {
@@ -990,6 +1049,10 @@ impl App {
                 self.drag = Some(Drag::Pan((x, y)));
                 self.redraw();
             }
+            Some(Drag::Select(_)) => {
+                self.drag = Some(Drag::Select((x, y)));
+                self.extend_selection();
+            }
             None => {
                 let hover = self.button_at(x, y);
                 if hover != self.hover {
@@ -1008,23 +1071,86 @@ impl App {
         }
     }
 
-    fn mouse_down(&mut self, x: f32, y: f32) {
+    /// Suit la souris ; au-delà d'un bord, fait défiler tant que le bouton est tenu.
+    fn extend_selection(&mut self) {
+        let Some(Drag::Select((x, y))) = self.drag else {
+            return;
+        };
+        let (view, cell, scale) = (self.view(), self.cell(), self.scale());
+        let beyond = |v: f32, low: f32, high: f32| (v - v.clamp(low, high)) / cell.1;
+        let rows = beyond(y, view.top, view.bottom).clamp(-6.0, 6.0);
+        let columns = beyond(x, view.left, view.right).clamp(-6.0, 6.0);
+        let mut moved = rows != 0.0 && self.content.scroll_by(rows, view, cell, scale);
+        if columns != 0.0 && !self.config.wrap {
+            moved |= self.content.shift_by(columns);
+        }
+        if let Content::Text(t) = &mut self.content {
+            let at = (x, y.clamp(view.top, view.bottom - 1.0));
+            t.extend_mark(&mut self.painter, at, scale);
+        }
+        if moved {
+            // SAFETY : minuteur de notre fenêtre.
+            unsafe { SetTimer(Some(self.window), TIMER_SCROLL, SCROLL_MS, None) };
+        }
+        self.redraw();
+    }
+
+    /// Clic simple, double ou triple dans le texte.
+    fn click_unit(&mut self, x: f32, y: f32, double: bool) -> Unit {
+        if double {
+            self.double_click = Some((Instant::now(), (x, y)));
+            return Unit::Word;
+        }
+        // SAFETY : lecture d'un réglage système.
+        let delay = u128::from(unsafe { GetDoubleClickTime() });
+        let near = 4.0 * self.scale();
+        match self.double_click.take() {
+            Some((at, p))
+                if at.elapsed().as_millis() <= delay
+                    && (p.0 - x).abs() <= near
+                    && (p.1 - y).abs() <= near =>
+            {
+                Unit::Line
+            }
+            _ => Unit::Char,
+        }
+    }
+
+    fn over_text(&self, x: f32, y: f32) -> bool {
+        let mut text = self.view();
+        text.right -= 12.0 * self.scale();
+        matches!(self.content, Content::Text(_))
+            && inside(&text, x, y)
+            && self.button_at(x, y).is_none()
+    }
+
+    fn mouse_down(&mut self, x: f32, y: f32, double: bool, shift: bool) {
         self.focus = None;
         if let Some(action) = self.button_at(x, y) {
             self.act(action);
             return;
         }
         let (view, cell, scale) = (self.view(), self.cell(), self.scale());
-        if let Some(bar) = self.content.scrollbar(view, cell, scale) {
-            if inside(&bar.track, x, y) {
-                let grip = if inside(&bar.thumb, x, y) {
-                    y - bar.thumb.top
+        let bar = self.content.scrollbar(view, cell, scale);
+        if let Some(bar) = bar.filter(|b| inside(&b.track, x, y)) {
+            let grip = if inside(&bar.thumb, x, y) {
+                y - bar.thumb.top
+            } else {
+                (bar.thumb.bottom - bar.thumb.top) / 2.0
+            };
+            self.drag = Some(Drag::Scroll(grip));
+            self.mouse_move(x, y);
+        } else if self.over_text(x, y) {
+            let unit = self.click_unit(x, y, double);
+            if let Content::Text(t) = &mut self.content {
+                if shift {
+                    t.extend_mark(&mut self.painter, (x, y), scale);
                 } else {
-                    (bar.thumb.bottom - bar.thumb.top) / 2.0
-                };
-                self.drag = Some(Drag::Scroll(grip));
-                self.mouse_move(x, y);
+                    t.begin_mark(&mut self.painter, (x, y), scale, unit);
+                }
             }
+            self.drag = Some(Drag::Select((x, y)));
+            self.redraw();
         } else if matches!(self.content, Content::Bitmap(_)) && inside(&view, x, y) {
             self.drag = Some(Drag::Pan((x, y)));
         }
@@ -1140,6 +1266,11 @@ impl App {
         match &self.content {
             Content::Text(_) => {
                 add(Action::Wrap, "\u{E751}", "Retour à la ligne (W)", true);
+                if self.copied {
+                    add(Action::Copy, "\u{E73E}", "Copié", true);
+                } else {
+                    add(Action::Copy, "\u{E8C8}", "Copier (Ctrl+C)", true);
+                }
             }
             Content::Bitmap(b) => {
                 add(Action::Rotate, "\u{E7AD}", "Pivoter (R)", true);
@@ -1539,6 +1670,11 @@ unsafe extern "system" fn procedure(
                     app.handle(Event::SelectionChanged);
                 }
                 TIMER_PURGE => app.rest(),
+                TIMER_SCROLL => app.extend_selection(),
+                TIMER_COPIED => {
+                    app.copied = false;
+                    app.redraw();
+                }
                 TIMER_REFINE => {
                     let view = app.view();
                     if let Content::Bitmap(b) = &mut app.content {
@@ -1570,12 +1706,29 @@ unsafe extern "system" fn procedure(
         }),
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             let (x, y) = point(lparam);
-            with_app(|app| app.mouse_down(x, y))
+            let double = message == WM_LBUTTONDBLCLK;
+            let shift = wparam.0 as u32 & MK_SHIFT.0 != 0;
+            with_app(|app| app.mouse_down(x, y, double, shift))
         }
         WM_LBUTTONUP => {
             with_app(|app| app.drag = None);
             let _ = unsafe { ReleaseCapture() };
             Some(())
+        }
+        WM_SETCURSOR if lparam.0 as u32 & 0xFFFF == HTCLIENT => {
+            let mut p = POINT::default();
+            // SAFETY : structure locale et curseur partagé du système.
+            let _ = unsafe { GetCursorPos(&mut p) };
+            let (x, y) = to_client(p.x as f32, p.y as f32);
+            match with_app(|app| app.over_text(x, y)) {
+                Some(true) => unsafe {
+                    if let Ok(beam) = LoadCursorW(None, IDC_IBEAM) {
+                        SetCursor(Some(beam));
+                    }
+                    return LRESULT(1);
+                },
+                _ => None,
+            }
         }
         WM_CAPTURECHANGED => with_app(|app| app.drag = None),
         WM_MOUSEWHEEL => {

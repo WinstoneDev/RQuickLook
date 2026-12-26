@@ -1,5 +1,6 @@
 //! Dessin Direct2D / DirectWrite : palette, polices et primitives.
 use rquicklook::highlight::{Span, Token};
+use std::ops::Range;
 use windows::core::{w, Interface, Result, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -7,7 +8,8 @@ use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
-    GetSysColor, COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_WINDOW, COLOR_WINDOWTEXT, SYS_COLOR_INDEX,
+    GetSysColor, COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW,
+    COLOR_WINDOWTEXT, SYS_COLOR_INDEX,
 };
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use windows_numerics::{Matrix3x2, Vector2};
@@ -43,6 +45,8 @@ pub struct Palette {
     pub muted: Color,
     pub accent: Color,
     pub hover: Color,
+    selection: Color,
+    selected_text: Color,
     tokens: [Color; 5],
 }
 
@@ -56,6 +60,8 @@ impl Palette {
         muted: rgb(0x9CA6BB),
         accent: rgb(0x74D9CE),
         hover: rgb(0x2C3343),
+        selection: rgb(0x2A5F68),
+        selected_text: rgb(0xFFFFFF),
         tokens: [
             rgb(0xC4A7FF),
             rgb(0x9CDBA5),
@@ -73,6 +79,8 @@ impl Palette {
         muted: rgb(0x576173),
         accent: rgb(0x0A766D),
         hover: rgb(0xDFE6EA),
+        selection: rgb(0xB5DEDA),
+        selected_text: rgb(0x1A212E),
         tokens: [
             rgb(0x7A3DB8),
             rgb(0x1C7439),
@@ -100,6 +108,8 @@ impl Palette {
             muted: text,
             accent,
             hover: system(COLOR_GRAYTEXT),
+            selection: accent,
+            selected_text: system(COLOR_HIGHLIGHTTEXT),
             tokens: [text; 5],
         }
     }
@@ -141,6 +151,7 @@ struct Target {
     target: ID2D1HwndRenderTarget,
     brush: ID2D1SolidColorBrush,
     tokens: Vec<ID2D1SolidColorBrush>,
+    selected: ID2D1SolidColorBrush,
     size: (u32, u32),
     palette: Palette,
 }
@@ -176,6 +187,23 @@ impl Painter {
 
     pub fn cell(&mut self, scale: f32) -> Result<(f32, f32)> {
         Ok(self.fonts(scale)?.cell)
+    }
+
+    /// Position dans `text`, en octets, la plus proche de l'abscisse `x` d'une rangée.
+    pub fn locate(&mut self, text: &str, x: f32, scale: f32) -> Result<usize> {
+        let text = drawable(text);
+        self.fonts(scale)?;
+        let fonts = self.fonts.as_ref().expect("créé juste avant");
+        let layout = mono_layout(&self.write, fonts, text)?;
+        let (mut trailing, mut within) = Default::default();
+        let mut hit = DWRITE_HIT_TEST_METRICS::default();
+        // SAFETY : mise en page valide et structures locales.
+        unsafe { layout.HitTestPoint(x, 0.0, &mut trailing, &mut within, &mut hit)? };
+        let mut units = hit.textPosition;
+        if trailing.as_bool() {
+            units += hit.length;
+        }
+        Ok(byte_of(text, units))
     }
 
     fn fonts(&mut self, scale: f32) -> Result<&Fonts> {
@@ -322,6 +350,7 @@ impl Painter {
                 },
             )?;
             let brush = target.CreateSolidColorBrush(&palette.text, None)?;
+            let selected = target.CreateSolidColorBrush(&palette.selected_text, None)?;
             let tokens = palette
                 .tokens
                 .iter()
@@ -331,6 +360,7 @@ impl Painter {
                 target,
                 brush,
                 tokens,
+                selected,
                 size,
                 palette,
             });
@@ -433,21 +463,19 @@ impl Canvas<'_> {
     }
 
     /// Rangée de code colorée, dont le coin haut gauche est `at`.
-    pub fn code(&self, text: &str, spans: &[Span], at: (f32, f32)) -> Result<()> {
-        // Une ligne sans retour peut mesurer un mégaoctet : borner ce qui part au dessin.
-        const MAX: usize = 4096;
-        let mut end = text.len().min(MAX);
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        let text = &text[..end];
-        let utf16: Vec<u16> = text.encode_utf16().collect();
+    ///
+    /// `marked` : partie sélectionnée. `through` : la sélection continue à la ligne suivante.
+    pub fn code(
+        &self,
+        text: &str,
+        spans: &[Span],
+        at: (f32, f32),
+        marked: Range<usize>,
+        through: bool,
+    ) -> Result<()> {
+        let text = drawable(text);
+        let layout = mono_layout(self.write, self.fonts, text)?;
         unsafe {
-            let format = &self.fonts.formats[Style::Mono as usize];
-            let _ = format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-            let layout = self
-                .write
-                .CreateTextLayout(&utf16, format, 1e6, self.fonts.cell.1)?;
             // Conversion octets → UTF-16 en un seul passage : les plages sont croissantes.
             let (mut byte, mut unit) = (0, 0u32);
             let mut to_units = |target: usize| {
@@ -474,6 +502,32 @@ impl Canvas<'_> {
                     },
                 )?;
             }
+            let marked = marked.start.min(text.len())..marked.end.min(text.len());
+            if !marked.is_empty() {
+                let start = text[..marked.start].encode_utf16().count() as u32;
+                let length = text[marked].encode_utf16().count() as u32;
+                for box_ in boxes(&layout, start, length, at)? {
+                    self.fill(
+                        self.row(box_.left, box_.left + box_.width, at.1),
+                        self.palette.selection,
+                    );
+                }
+                layout.SetDrawingEffect(
+                    &self.target.selected,
+                    DWRITE_TEXT_RANGE {
+                        startPosition: start,
+                        length,
+                    },
+                )?;
+            }
+            if through {
+                // Saut de ligne sélectionné : une demi-colonne après le texte.
+                let mut size = DWRITE_TEXT_METRICS::default();
+                layout.GetMetrics(&mut size)?;
+                let end = at.0 + size.widthIncludingTrailingWhitespace;
+                let mark = self.row(end, end + self.fonts.cell.0 / 2.0, at.1);
+                self.fill(mark, self.palette.selection);
+            }
             self.target.target.DrawTextLayout(
                 Vector2 { X: at.0, Y: at.1 },
                 &layout,
@@ -482,6 +536,10 @@ impl Canvas<'_> {
             );
         }
         Ok(())
+    }
+
+    fn row(&self, left: f32, right: f32, top: f32) -> Area {
+        area(left.round(), top, right.round(), top + self.fonts.cell.1)
     }
 
     pub fn bitmap(&self, bitmap: &rquicklook::preview::Bitmap) -> Result<Image> {
@@ -546,6 +604,64 @@ impl Canvas<'_> {
             target.SetTransform(&Matrix3x2::identity());
         }
     }
+}
+
+/// Une ligne sans retour peut mesurer un mégaoctet : borner ce qui part au dessin.
+fn drawable(text: &str) -> &str {
+    const MAX: usize = 4096;
+    let mut end = text.len().min(MAX);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+fn mono_layout(write: &IDWriteFactory, fonts: &Fonts, text: &str) -> Result<IDWriteTextLayout> {
+    let utf16: Vec<u16> = text.encode_utf16().collect();
+    let format = &fonts.formats[Style::Mono as usize];
+    // SAFETY : interfaces DirectWrite valides, texte copié par l'appel.
+    unsafe {
+        format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+        write.CreateTextLayout(&utf16, format, 1e6, fonts.cell.1)
+    }
+}
+
+/// Convertit une position UTF-16 en position dans la chaîne.
+fn byte_of(text: &str, units: u32) -> usize {
+    let mut seen = 0;
+    for (i, c) in text.char_indices() {
+        if seen >= units {
+            return i;
+        }
+        seen += c.len_utf16() as u32;
+    }
+    text.len()
+}
+
+/// Rectangles couverts par une plage : plusieurs si le sens de lecture change.
+fn boxes(
+    layout: &IDWriteTextLayout,
+    start: u32,
+    length: u32,
+    at: (f32, f32),
+) -> Result<Vec<DWRITE_HIT_TEST_METRICS>> {
+    let mut found = vec![DWRITE_HIT_TEST_METRICS::default(); 8];
+    let mut count = 0;
+    // SAFETY : la tranche fixe le nombre d'éléments que l'appel peut écrire.
+    unsafe {
+        let hit = |found: &mut Vec<_>, count: &mut u32| {
+            layout.HitTestTextRange(start, length, at.0, at.1, Some(found), count)
+        };
+        if let Err(error) = hit(&mut found, &mut count) {
+            if count as usize <= found.len() {
+                return Err(error);
+            }
+            found.resize(count as usize, Default::default());
+            hit(&mut found, &mut count)?;
+        }
+    }
+    found.truncate(count as usize);
+    Ok(found)
 }
 
 /// Copie d'un bitmap côté Direct2D, liée à la cible qui l'a créée.
