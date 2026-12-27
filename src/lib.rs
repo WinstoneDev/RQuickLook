@@ -10,6 +10,7 @@ pub mod keys;
 pub mod lang;
 pub mod layout;
 pub mod marking;
+pub mod office;
 pub mod page;
 pub mod playback;
 pub mod preview;
