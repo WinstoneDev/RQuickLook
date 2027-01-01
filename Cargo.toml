@@ -19,12 +19,12 @@ path = "src/host/main.rs"
 
 # Justification des dépendances : docs/DECISIONS.md
 [target.'cfg(windows)'.dependencies]
-windows-core = "0.62"
-windows-future = "0.3"
-windows-numerics = "0.3"
+windows-core = "0.101"
+windows-future = "0.101"
+windows-numerics = "0.101"
 
 [target.'cfg(windows)'.dependencies.windows]
-version = "0.62"
+version = "0.101"
 features = [
     "Data_Pdf",
     "Foundation",
